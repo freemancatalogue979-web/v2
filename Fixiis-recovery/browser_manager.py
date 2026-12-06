@@ -2405,6 +2405,14 @@ class DirectChromeLauncher:
         elif visible_window and width and height:
             flags += [f'--window-size={int(width)},{int(height)}', '--window-position=0,0']
 
+        # Chrome-native capture trial (isolated direct-to-viewer lane).  The
+        # switches are inert until the controller calls getDisplayMedia.
+        try:
+            from native_capture import native_capture_chrome_args
+            flags += native_capture_chrome_args()
+        except Exception:
+            logger.debug("[NATIVE-CAPTURE] launch-arg helper unavailable", exc_info=True)
+
         if hide_scrollbars is None:
             hide_scrollbars = os.environ.get('BM_HIDE_SCROLLBARS', '0') in ('1', 'true', 'yes')
         if hide_scrollbars:

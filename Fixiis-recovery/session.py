@@ -454,6 +454,14 @@ class NeoStreamingSession:
         # Pure CDP Streamer (no fallback)
         self._streamer = None
         self._streaming_type = "cdp"
+
+        # Chrome-native capture trial (getDisplayMedia + direct WebRTC).
+        # Kept entirely separate from the server aiortc pipeline above.
+        self._native_bridge = None
+        self._native_controller_page = None
+        self._native_controller_opening = False
+        self._native_start_lock = asyncio.Lock()
+        self._native_restart_task: Optional[asyncio.Task] = None
         
         # Profile management
         self._profile_saved = False
@@ -520,6 +528,9 @@ class NeoStreamingSession:
 
         # PERFORMANCE: Streaming task management for independent execution
         self._streaming_task: Optional[asyncio.Task] = None
+        self._stream_monitor_task: Optional[asyncio.Task] = None
+        self._profile_sync_task: Optional[asyncio.Task] = None
+        self._page_transition_task: Optional[asyncio.Task] = None
         self._streaming_shutdown_event = asyncio.Event()
 
         # PERFORMANCE: Frame pacing configuration
@@ -1671,6 +1682,16 @@ class NeoStreamingSession:
                 log("[TABS] Ignoring new page event for an already-closed target")
                 return
 
+            # The native-capture controller is an internal automation tab, not
+            # user content.  It must never become the streamed/input target or
+            # cause the real content tab to close.  The opening flag covers
+            # the create/event race; object identity covers a late event.
+            if (page is getattr(self, "_native_controller_page", None)
+                    or getattr(self, "_native_controller_opening", False)):
+                self._native_controller_page = page
+                log("[NATIVE-CAPTURE] Ignoring internal controller tab")
+                return
+
             # A target lifecycle race must never turn one renderer into two
             # session tabs.  If we already track this exact CDP/Playwright
             # target, keep the existing live SBPage and ignore the duplicate.
@@ -1918,6 +1939,11 @@ class NeoStreamingSession:
                     log(f"[TABS] CDP screencast switched to {page_id}")
                 except Exception as e:
                     log_error(f"[TABS] Error switching CDP screencast: {e}")
+
+            # A native-capture track is bound to one tab.  Re-acquire it when
+            # the user opens/activates another content tab.
+            if getattr(self, "_native_bridge", None) is not None:
+                self._schedule_native_capture_restart("tab_switch")
             
             # Send updated metadata
             try:
@@ -2106,10 +2132,12 @@ class NeoStreamingSession:
                 except Exception as notify_err:
                     log(f"[INDEPENDENT] Failed to send webrtc_ready: {notify_err}")
 
-                # Start monitoring tasks
-                asyncio.create_task(self._stream_monitor())
-                asyncio.create_task(self._profile_sync_loop())
-                asyncio.create_task(self._page_transition_monitor())
+                # Start monitoring tasks (tracked so the native trial can
+                # stop/restart the whole server video stack without leaving
+                # duplicate monitors behind).
+                self._stream_monitor_task = asyncio.create_task(self._stream_monitor())
+                self._profile_sync_task = asyncio.create_task(self._profile_sync_loop())
+                self._page_transition_task = asyncio.create_task(self._page_transition_monitor())
 
                 # Main independent loop - keep task alive while the streamer runs.
                 # The streamer has its own screencast/watchdog/keepalive tasks,
@@ -3357,6 +3385,373 @@ class NeoStreamingSession:
         except Exception:
             pass
 
+    async def stop_server_video_pipeline(self) -> None:
+        """Stop server-side capture/encode while keeping the browser alive.
+
+        The native-capture trial must measure Chrome's encoder without an
+        aiortc/OpenCV pipeline competing for CPU in parallel.
+        """
+        try:
+            self._streaming_shutdown_event.set()
+        except Exception:
+            pass
+        task = getattr(self, "_streaming_task", None)
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await asyncio.wait_for(task, timeout=3.0)
+            except (asyncio.CancelledError, asyncio.TimeoutError):
+                pass
+            except Exception:
+                logger.debug("[NATIVE-CAPTURE] server streaming task stop failed", exc_info=True)
+        self._streaming_task = None
+        for attr in (
+            "_stream_monitor_task", "_profile_sync_task", "_page_transition_task"
+        ):
+            monitor = getattr(self, attr, None)
+            if monitor is not None and not monitor.done():
+                monitor.cancel()
+            setattr(self, attr, None)
+        streamer = getattr(self, "_streamer", None)
+        self._streamer = None
+        if streamer is not None:
+            try:
+                await streamer.stop()
+            except Exception:
+                logger.debug("[NATIVE-CAPTURE] server streamer stop failed", exc_info=True)
+        log("[NATIVE-CAPTURE] server video pipeline stopped (browser kept alive)")
+
+    async def resume_server_video_pipeline(self) -> None:
+        """Best-effort restore of the normal server WebRTC path.
+
+        The native trial must never leave a session without video when the
+        Chrome capture path is unavailable or the operator cancels it.
+        """
+        try:
+            if not self.is_active:
+                return
+            task = getattr(self, "_streaming_task", None)
+            if task is not None and not task.done():
+                return
+            self._streaming_shutdown_event.clear()
+            self._streaming_task = asyncio.create_task(
+                self._streaming_loop_independent()
+            )
+            log("[NATIVE-CAPTURE] server video pipeline resumed")
+        except Exception:
+            logger.debug("[NATIVE-CAPTURE] server pipeline resume failed", exc_info=True)
+
+    def _native_controller_alive(self) -> bool:
+        page = getattr(self, "_native_controller_page", None)
+        if page is None:
+            return False
+        try:
+            if getattr(page, "_closed", False):
+                return False
+            is_closed = getattr(page, "is_closed", None)
+            if callable(is_closed) and is_closed():
+                return False
+        except Exception:
+            return False
+        return True
+
+    async def _evaluate_with_user_gesture(self, page: Any, expression: str,
+                                          timeout_ms: int = 20000) -> Any:
+        """Runtime.evaluate with userGesture=true for getDisplayMedia.
+
+        Playwright does not expose the protocol's userGesture flag through
+        page.evaluate(), and SeleniumBase's page wrapper is intentionally
+        Playwright-shaped.  Use a raw CDP session for both backends.
+        """
+        from native_capture import decode_cdp_evaluate_value
+
+        params = {
+            "expression": expression,
+            "awaitPromise": True,
+            "returnByValue": True,
+            "userGesture": True,
+            "allowUnsafeEvalBlockedByCSP": True,
+        }
+        # SeleniumBase adapter: page._session is the page-scoped CDP session.
+        sb_session = getattr(page, "_session", None)
+        if sb_session is not None and callable(getattr(sb_session, "send", None)):
+            response = await sb_session.send(
+                "Runtime.evaluate", params, timeout=max(5, timeout_ms / 1000)
+            )
+            return decode_cdp_evaluate_value(response)
+
+        # Playwright: create a temporary CDP session on the controller page.
+        cdp = await page.context.new_cdp_session(page)
+        try:
+            response = await cdp.send("Runtime.evaluate", params)
+            return decode_cdp_evaluate_value(response)
+        finally:
+            try:
+                await cdp.detach()
+            except Exception:
+                pass
+
+    async def start_native_capture(self, viewer_ws: Any = None,
+                                   options: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Open/reuse the controller tab and start Chrome tab capture.
+
+        Returns the actual captured track settings reported by Chrome.  The
+        caller is responsible for advertising native_capture_ready only after
+        this method succeeds.
+        """
+        from native_capture import (
+            NATIVE_CAPTURE_TARGET_TITLE,
+            create_bridge,
+            native_capture_enabled,
+            new_native_capture_token,
+        )
+
+        if not native_capture_enabled():
+            raise RuntimeError("native capture is disabled (set NATIVE_CAPTURE=true)")
+        if not self.is_active:
+            raise RuntimeError("session is not active")
+        target = self.get_active_page()
+        if target is None:
+            raise RuntimeError("no active content tab to capture")
+
+        options = {
+            k: v for k, v in dict(options or {}).items()
+            if k not in ("type", "session_id")
+        }
+        async with self._native_start_lock:
+            # The trial exists to prove zero server video work; do not run the
+            # aiortc/OpenCV pipeline alongside Chrome's encoder.
+            await self.stop_server_video_pipeline()
+
+            native_started = False
+            try:
+                bridge = self._native_bridge
+                if bridge is None:
+                    bridge = await create_bridge(self.session_id, new_native_capture_token())
+                    self._native_bridge = bridge
+                if viewer_ws is not None:
+                    await bridge.attach_viewer(viewer_ws)
+                if options:
+                    bridge.last_options = dict(options)
+                elif getattr(bridge, "last_options", None):
+                    options = dict(bridge.last_options)
+
+                if not self._native_controller_alive():
+                    bridge.controller_ready.clear()
+                    bridge.capturing = False
+                    self._native_controller_opening = True
+                    try:
+                        page = await self.context.new_page()
+                    finally:
+                        # The opening flag covers events delivered while
+                        # new_page() is in flight; the page object identity
+                        # covers any late duplicate event.
+                        self._native_controller_opening = False
+                    self._native_controller_page = page
+                    port = int(getattr(self.config, "port", 8446) or 8446)
+                    scheme = (
+                        "https" if getattr(self.config, "use_https", False)
+                        else "http"
+                    )
+                    controller_url = (
+                        f"{scheme}://127.0.0.1:{port}/native-capture/controller"
+                        f"?session_id={self.session_id}&token={bridge.token}"
+                    )
+                    await page.goto(
+                        controller_url,
+                        wait_until="domcontentloaded",
+                        timeout=15000,
+                    )
+                    await asyncio.wait_for(
+                        bridge.controller_ready.wait(), timeout=12.0
+                    )
+                elif not bridge.controller_ready.is_set():
+                    try:
+                        await asyncio.wait_for(bridge.controller_ready.wait(), timeout=8.0)
+                    except asyncio.TimeoutError:
+                        # Reload a live-but-disconnected controller document.
+                        self._native_controller_page = None
+                        raise RuntimeError("native capture controller did not connect")
+
+                target = self.get_active_page()
+                if target is None:
+                    raise RuntimeError("content tab disappeared before capture")
+
+                try:
+                    old_title = await target.title()
+                except Exception:
+                    old_title = ""
+                try:
+                    await target.evaluate(
+                        "(title) => { document.title = title; return document.title; }",
+                        NATIVE_CAPTURE_TARGET_TITLE,
+                    )
+                except Exception as exc:
+                    raise RuntimeError(f"could not mark content tab for capture: {exc}")
+
+                ice_servers = options.get("iceServers") or [
+                    {"urls": "stun:stun.l.google.com:19302"},
+                    {"urls": "stun:stun1.l.google.com:19302"},
+                ]
+                payload = {
+                    "frameRate": int(options.get("frameRate", 60) or 60),
+                    "bitrate": int(options.get("bitrate", 12_000_000) or 12_000_000),
+                    "contentHint": str(options.get("contentHint", "detail") or "detail"),
+                    "degradationPreference": str(
+                        options.get("degradationPreference", "maintain-resolution")
+                        or "maintain-resolution"
+                    ),
+                    "iceServers": ice_servers,
+                }
+                expression = (
+                    "(async () => {"
+                    "if (typeof window.startNativeCapture !== 'function')"
+                    "  return {ok:false, error:'controller start function missing'};"
+                    f"return await window.startNativeCapture({json.dumps(payload)});"
+                    "})()"
+                )
+                try:
+                    result = await self._evaluate_with_user_gesture(
+                        self._native_controller_page,
+                        expression,
+                        timeout_ms=20000,
+                    )
+                finally:
+                    # Restore only if the page has not replaced our sentinel title
+                    # while the capture picker was being accepted.
+                    try:
+                        await target.evaluate(
+                            "([sentinel, old]) => {"
+                            "if (document.title === sentinel) document.title = old;"
+                            "return document.title;"
+                            "}",
+                            [NATIVE_CAPTURE_TARGET_TITLE, old_title],
+                        )
+                    except Exception:
+                        pass
+
+                if not isinstance(result, dict) or not result.get("ok"):
+                    message = (
+                        result.get("error") if isinstance(result, dict) else str(result)
+                    ) or "unknown getDisplayMedia failure"
+                    bridge.last_error = str(message)
+                    raise RuntimeError(str(message))
+
+                bridge.capturing = True
+                bridge.started_at = time.time()
+                bridge.last_error = ""
+                bridge.last_stats = dict(result.get("settings") or {})
+                try:
+                    # Input belongs to the content tab, not the controller.
+                    await target.bring_to_front()
+                except Exception:
+                    pass
+                log(
+                    f"[NATIVE-CAPTURE] Chrome tab capture active: "
+                    f"{bridge.last_stats.get('width', '?')}x"
+                    f"{bridge.last_stats.get('height', '?')} "
+                    f"@ {bridge.last_stats.get('frameRate', '?')}fps"
+                )
+                native_started = True
+                return {
+                    "ok": True,
+                    "session_id": self.session_id,
+                    "capture": bridge.last_stats,
+                    "ice_servers": ice_servers,
+                    "controller": bridge.status(),
+                }
+            finally:
+                if not native_started:
+                    bridge = getattr(self, "_native_bridge", None)
+                    if not (bridge is not None and bridge.capturing):
+                        await self.resume_server_video_pipeline()
+
+    async def handle_native_webrtc_offer(self, sdp: str, sdp_type: str = "offer",
+                                         options: Optional[Dict[str, Any]] = None) -> None:
+        bridge = getattr(self, "_native_bridge", None)
+        if bridge is None or not bridge.capturing:
+            raise RuntimeError("native capture is not active")
+        await bridge.send_controller({
+            "type": "offer",
+            "sdp": sdp,
+            "sdp_type": sdp_type or "offer",
+            "options": dict(options or {}),
+        })
+
+    async def handle_native_webrtc_ice(self, candidate_data: Any) -> None:
+        bridge = getattr(self, "_native_bridge", None)
+        if bridge is None or not bridge.controller_ready.is_set():
+            return
+        await bridge.send_controller({
+            "type": "ice_candidate",
+            "candidate": candidate_data,
+        })
+
+    async def stop_native_capture(self) -> None:
+        from native_capture import drop_bridge
+
+        bridge = getattr(self, "_native_bridge", None)
+        self._native_bridge = None
+        if bridge is not None:
+            bridge.capturing = False
+            try:
+                await bridge.send_controller({"type": "stop"})
+            except Exception:
+                pass
+        page = getattr(self, "_native_controller_page", None)
+        self._native_controller_page = None
+        if page is not None:
+            try:
+                await page.close()
+            except Exception:
+                pass
+        try:
+            await drop_bridge(self.session_id)
+        except Exception:
+            pass
+        # A manual stop should put the normal server WebRTC/WS path back.
+        # During session cleanup is_active is already false, so this is a no-op.
+        await self.resume_server_video_pipeline()
+        log("[NATIVE-CAPTURE] stopped")
+
+    def _schedule_native_capture_restart(self, reason: str,
+                                         force: bool = False) -> None:
+        bridge = getattr(self, "_native_bridge", None)
+        if bridge is None:
+            return
+        if not force and not getattr(bridge, "capturing", False):
+            return
+        task = getattr(self, "_native_restart_task", None)
+        if task is not None and not task.done():
+            return
+
+        async def _restart() -> None:
+            try:
+                await asyncio.sleep(0.6)
+                if self._native_bridge is not bridge:
+                    return
+                await self.start_native_capture(
+                    viewer_ws=bridge.viewer_ws,
+                    options=dict(getattr(bridge, "last_options", {}) or {}),
+                )
+                await bridge.send_viewer({
+                    "type": "native_capture_ready",
+                    "reason": reason,
+                    "session_id": self.session_id,
+                    "capture": bridge.last_stats,
+                })
+            except Exception as exc:
+                logger.warning("[NATIVE-CAPTURE] restart after %s failed: %s", reason, exc)
+                try:
+                    await bridge.send_viewer({
+                        "type": "native_capture_error",
+                        "message": f"restart after {reason} failed: {exc}",
+                    })
+                except Exception:
+                    pass
+
+        self._native_restart_task = asyncio.create_task(_restart())
+
     async def handle_webrtc_offer(self, sdp: str, sdp_type: str) -> Dict:
         """
         Process a WebRTC SDP offer from the client.
@@ -3631,6 +4026,16 @@ class NeoStreamingSession:
         self.is_active = False
         self.is_sleeping = False
         self.inputs_enabled = False
+
+        # Close the native-capture controller/peer and release its registry
+        # entry.  The browser itself is torn down below as usual.
+        try:
+            restart_task = getattr(self, "_native_restart_task", None)
+            if restart_task is not None and not restart_task.done():
+                restart_task.cancel()
+            await self.stop_native_capture()
+        except Exception:
+            logger.debug("[Cleanup] native capture shutdown failed", exc_info=True)
 
         # Cancel ALL background tasks
         tasks_to_cancel = [

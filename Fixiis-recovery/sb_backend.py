@@ -1877,6 +1877,13 @@ class SBHandle:
             "--password-store=basic",
             "--enable-features=PasswordManager,CredentialManager",
         ]
+        # Chrome-native capture trial (inert until getDisplayMedia is called
+        # by the isolated controller tab).
+        try:
+            from native_capture import native_capture_chrome_args
+            args.extend(native_capture_chrome_args())
+        except Exception:
+            logger.debug("[NATIVE-CAPTURE] SB launch-arg helper unavailable", exc_info=True)
         if self.mobile:
             args.append("--hide-scrollbars")
         if sys.platform.startswith("linux"):

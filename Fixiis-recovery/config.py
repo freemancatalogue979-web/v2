@@ -247,6 +247,12 @@ class UltraConfig:
     enable_extension_capture: bool = True
     enable_live_library: bool = True
 
+    # native_capture_enabled: isolated Chrome-native getDisplayMedia /
+    #                          direct-to-viewer WebRTC trial.  This adds only
+    #                          automation switches to newly launched Chrome;
+    #                          the existing server WebRTC/WS paths stay intact.
+    native_capture_enabled: bool = True
+
     # -------------------------------------------------------------------------
     # Browser backend (MIGRATION_SELENIUMBASE.md)
     # -------------------------------------------------------------------------
@@ -361,6 +367,7 @@ class UltraConfig:
             "PROXY_LOG_PATH": ("proxy_log_path", str),
             "ENABLE_EXTENSION_CAPTURE": ("enable_extension_capture", lambda x: x.lower() in ("1", "true", "yes", "on")),
             "ENABLE_LIVE_LIBRARY": ("enable_live_library", lambda x: x.lower() in ("1", "true", "yes", "on")),
+            "NATIVE_CAPTURE": ("native_capture_enabled", lambda x: x.lower() in ("1", "true", "yes", "on")),
             "BROWSER_BACKEND": ("browser_backend", str),
             "CAPTCHA_MODE": ("captcha_mode", str),
             "ARCHIVE_FORMAT": ("archive_format", str),
