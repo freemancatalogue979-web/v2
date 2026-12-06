@@ -507,6 +507,74 @@ def frame_to_css(value, dpr: float = None) -> float:
     return number / scale
 
 
+def supersample_scale(
+    pixel_ratio=None,
+    is_mobile: bool = False,
+    css_width: int = 0,
+    css_height: int = 0,
+    max_surface_dim: int = 0,
+) -> int:
+    """Compute the integer Chrome compositor super-sample factor (1, 2, or 3).
+
+    Chrome's ``Page.startScreencast`` emits frames at the compositor surface
+    resolution, which is fixed at browser launch via
+    ``--force-device-scale-factor=N`` where ``N`` MUST be an integer >= 1:
+
+      * Phones (``is_mobile=True`` or narrow CSS viewport): target ``3`` so
+        3x phones (e.g. 390x844 -> 1170x2532) land 1:1 on the device pixel
+        grid with zero resampling, and 2x-2.75x phones get true 3x SSAA.
+      * Desktops / tablets: target ``max(2, ceil(pixel_ratio))`` (capped at 3)
+        so both Retina and 1x displays receive super-sampled frames.
+      * Steps down only when ``max(css_width, css_height) * scale`` would
+        exceed ``max_surface_dim`` (default 3840, override via
+        ``SUPER_SAMPLE_MAX_DIM``).
+    """
+    import math
+
+    env_forced = (os.environ.get("SUPER_SAMPLE_SCALE") or "").strip()
+    if env_forced:
+        try:
+            forced = int(float(env_forced))
+            return max(1, min(3, forced))
+        except (TypeError, ValueError):
+            pass
+
+    if max_surface_dim <= 0:
+        try:
+            max_surface_dim = int(os.environ.get("SUPER_SAMPLE_MAX_DIM") or 3840)
+        except (TypeError, ValueError):
+            max_surface_dim = 3840
+    max_surface_dim = max(1280, max_surface_dim)
+
+    try:
+        cw = max(0, int(css_width or 0))
+    except (TypeError, ValueError):
+        cw = 0
+    try:
+        ch = max(0, int(css_height or 0))
+    except (TypeError, ValueError):
+        ch = 0
+
+    mobile_like = bool(is_mobile) or (0 < cw < 768)
+    if mobile_like:
+        target = 3
+    else:
+        try:
+            dpr = float(pixel_ratio) if pixel_ratio is not None else stream_dpr()
+        except (TypeError, ValueError):
+            dpr = stream_dpr()
+        if dpr != dpr or dpr <= 0 or dpr == float("inf"):
+            dpr = stream_dpr()
+        target = max(2, min(3, int(math.ceil(dpr - 1e-6))))
+
+    largest_css = max(cw, ch)
+    if largest_css > 0:
+        while target > 1 and (largest_css * target) > max_surface_dim:
+            target -= 1
+
+    return max(1, min(3, int(target)))
+
+
 # Paths
 BASE_DIR = Path(__file__).parent
 PROFILES_DIR = BASE_DIR / "profiles"

@@ -12002,7 +12002,58 @@ async def websocket_endpoint(websocket: WebSocket):
                         "payload": payload,
                     })
 
-                # WebRTC signaling disabled for DOM-capture-only mode
+                # ---- WebRTC signaling for super-sampled CDP screencast ----
+                elif msg_type in ('webrtc_offer', 'offer'):
+                    sdp = message.get('sdp')
+                    if sdp:
+                        try:
+                            answer = await session.handle_webrtc_offer(
+                                sdp=sdp,
+                                sdp_type=message.get('sdp_type') or 'offer',
+                            )
+                            await websocket.send_json({
+                                "type": "webrtc_answer",
+                                "sdp": answer.get("sdp", ""),
+                                "sdp_type": answer.get("type", "answer"),
+                            })
+                        except Exception as webrtc_err:
+                            logger.warning("[WS] WebRTC offer failed: %s", webrtc_err)
+                            try:
+                                await websocket.send_json({
+                                    "type": "webrtc_error",
+                                    "stage": "offer",
+                                    "message": str(webrtc_err),
+                                })
+                            except Exception:
+                                pass
+
+                elif msg_type in ('webrtc_ice_candidate', 'webrtc_ice', 'ice_candidate'):
+                    candidate_data = message.get('candidate')
+                    if isinstance(candidate_data, str):
+                        candidate_data = {
+                            "candidate": candidate_data,
+                            "sdpMid": message.get('sdpMid'),
+                            "sdpMLineIndex": message.get('sdpMLineIndex'),
+                        }
+                    elif isinstance(candidate_data, dict):
+                        candidate_data = dict(candidate_data)
+                        if candidate_data.get('sdpMid') is None:
+                            candidate_data['sdpMid'] = message.get('sdpMid')
+                        if candidate_data.get('sdpMLineIndex') is None:
+                            candidate_data['sdpMLineIndex'] = message.get('sdpMLineIndex')
+                    if candidate_data is not None:
+                        await session.handle_webrtc_ice_candidate(candidate_data)
+
+                elif msg_type in ('stream_nudge', 'webrtc_request_keyframe', 'request_keyframe'):
+                    streamer = getattr(session, '_streamer', None)
+                    if streamer is not None and getattr(streamer, 'is_active', False):
+                        try:
+                            # Nudging includes a short damage-settle wait and
+                            # possibly a still capture; never block the
+                            # WebSocket input loop behind it.
+                            asyncio.create_task(streamer.nudge_repaint())
+                        except Exception:
+                            logger.debug("[WS] stream nudge failed", exc_info=True)
                 
                 elif msg_type == 'sleep':
                     # Client requesting sleep mode

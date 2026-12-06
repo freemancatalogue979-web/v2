@@ -20,6 +20,7 @@ import logging
 from frame_pool import FramePool, PacketPool, StreamingPipeline
 from log_utils import throttled
 from dom_capture import DOMCaptureSession, LIVE_DELTA, is_redraw_only_host
+from config import supersample_scale as _supersample_scale
 
 
 def _sb_backend_enabled() -> bool:
@@ -32,29 +33,23 @@ def _sb_backend_enabled() -> bool:
     except Exception:
         return False
 
-# Import WebRTC streamer for high-performance video delivery
+# Import WebRTC streamer for super-sampled CDP screencast over WebRTC
 try:
-    from webrtc_stream import WebRTCStreamer, WebRTCConfig, create_webrtc_streamer
+    from webrtc_stream import (
+        WebRTCStreamer,
+        WebRTCConfig,
+        create_webrtc_streamer,
+        AIORTC_AVAILABLE as _AIORTC_AVAILABLE,
+    )
     WEBRTC_AVAILABLE = True
 except Exception as e:
     logger = logging.getLogger(__name__)
     logger.debug("WebRTC optional dependencies unavailable: %s", e)
     WEBRTC_AVAILABLE = False
-    # Fall back to a None placeholder so attribute checks don't blow up
+    _AIORTC_AVAILABLE = False
     WebRTCStreamer = None
     WebRTCConfig = None
     create_webrtc_streamer = None
-
-# FORCE: Disable WebRTC at runtime for DOM-capture-only deployments.
-# This prevents accidental creation of WebRTC streamers and keeps the
-# server strictly in DOM-capture over WebSocket mode.
-try:
-    WEBRTC_AVAILABLE = False
-    WebRTCStreamer = None
-    WebRTCConfig = None
-    create_webrtc_streamer = None
-except Exception:
-    pass
 
 logger = logging.getLogger(__name__)
 
@@ -484,6 +479,14 @@ class NeoStreamingSession:
             self.is_mobile = bool(self.user_agent and any(mobile_id in self.user_agent.lower()
                 for mobile_id in ['android', 'webos', 'iphone', 'ipad', 'ipod',
                                 'blackberry', 'iemobile', 'opera mini', 'opera mobi']))
+
+        # Integer Chrome compositor super-sample scale (3x on phones, 2x-3x on desktop)
+        self.supersample_scale: int = _supersample_scale(
+            pixel_ratio=self.pixel_ratio,
+            is_mobile=self.is_mobile,
+            css_width=int(self.viewport.get('width', 1920)),
+            css_height=int(self.viewport.get('height', 1080)),
+        )
         
         # Resize debounce - prevents flash during page navigation
         self._resize_debounce_task = None
@@ -662,7 +665,7 @@ class NeoStreamingSession:
                     _sb_browser = await launch_for_session(
                         self.session_id,
                         self.viewport,
-                        self.pixel_ratio,
+                        float(self.supersample_scale),
                         self.user_id,
                         self.user_agent,
                         self.is_mobile,
@@ -698,7 +701,7 @@ class NeoStreamingSession:
                 self.browser, self.context = await self.browser_manager.create_browser(
                     self.session_id,
                     self.viewport,
-                    self.pixel_ratio,
+                    float(self.supersample_scale),
                     self.user_id,
                     self.gpu_id,
                     self.user_agent,
@@ -712,16 +715,23 @@ class NeoStreamingSession:
                 return False
 
             self.page = await self.context.new_page()
-            self.dom_capture = DOMCaptureSession(page=self.page, websocket=self.websocket, client_id=self.session_id)
+            self.dom_capture = None
             if self.viewport and self.viewport.get('width') and self.viewport.get('height'):
                 try:
                     vp_w = int(self.viewport['width'])
                     vp_h = int(self.viewport['height'])
                     await self.page.set_viewport_size({
                         'width': vp_w,
-                        'height': vp_h
+                        'height': vp_h,
+                        'deviceScaleFactor': int(self.supersample_scale),
+                        'screenWidth': vp_w,
+                        'screenHeight': vp_h,
                     })
-                    logger.info(f"[STARTUP] Applied exact device viewport: {vp_w}x{vp_h} (mobile={self.is_mobile})")
+                    logger.info(
+                        f"[STARTUP] Applied super-sampled viewport: {vp_w}x{vp_h} CSS "
+                        f"@ {self.supersample_scale}x -> {vp_w * self.supersample_scale}x"
+                        f"{vp_h * self.supersample_scale} (mobile={self.is_mobile})"
+                    )
                 except Exception as e:
                     logger.warning(f"[STARTUP] Viewport resize failed: {e}")
 
@@ -804,24 +814,15 @@ class NeoStreamingSession:
                 f"(no surface scaling)"
             )
             
-            # Start DOM capture path (replace legacy streaming loop)
+            # Start super-sampled CDP screencast over WebRTC
             self._streaming_shutdown_event.clear()
-            # THE FIRST CAPTURE GOES FIRST.  Everything below this line is
-            # bookkeeping — a profile write to disk, a heartbeat timer — and it
-            # used to be awaited BEFORE the capture even started, so a visitor
-            # paid for our housekeeping in the only window where they have
-            # nothing on screen.  The capture does not read any of it.
-            try:
-                # Force an immediate capture on initial connect so the client
-                # receives the first full snapshot even if the page-side
-                # observer hasn't been installed yet.
-                asyncio.create_task(self.capture_remote_page(reason="initial_connect", force=True))
-                if self.dom_capture and not getattr(self.dom_capture, 'url_watch_task', None):
-                    self.dom_capture.url_watch_task = asyncio.create_task(self.dom_capture.watch_url())
-            except Exception as e:
-                logger.warning(f"[STARTUP] DOM capture init failed: {e}")
+            self._streaming_task = asyncio.create_task(self._streaming_loop_independent())
+            # Preserve the cold-start contract: the first capture/nudge is
+            # launched before profile bookkeeping. In live mode this is a
+            # streamer repaint; it never constructs DOM capture.
+            asyncio.create_task(self.capture_remote_page(reason="initial_connect", force=True))
 
-            # Save initial profile info (now concurrent with the first capture)
+            # Save initial profile info (concurrent with streaming startup)
             await self._save_profile_info()
             
             # Start heartbeat monitoring (Part 3)
@@ -834,6 +835,44 @@ class NeoStreamingSession:
         except Exception as e:
             log_error(f"Session start failed: {e}")
             return False
+
+    async def _notify_keyboard_request(self, field_info: Optional[Dict] = None):
+        """Send the focused field geometry to the client.
+
+        Mobile browsers only open the soft keyboard from a synchronous focus
+        inside a real touch handler, so the client keeps these rectangles and
+        focuses its hidden input on touchend. The field metadata is included
+        both at the top level (for older clients) and as ``field`` (for the
+        DPR/canvas client).
+        """
+        try:
+            if not self.websocket or not self.is_active:
+                return
+            payload = {"type": "request_keyboard"}
+            if isinstance(field_info, dict):
+                payload["field"] = field_info
+                for key in ("inputMode", "rect", "name", "fieldCategory", "tagName", "context"):
+                    if key in field_info:
+                        payload[key] = field_info[key]
+                if "type" in field_info:
+                    payload["field_type"] = field_info.get("type")
+            await self.websocket.send_json(payload)
+        except Exception:
+            pass
+
+    async def _notify_input_rects(self, rects):
+        """Publish visible text-input rectangles in CSS viewport coordinates."""
+        try:
+            if not self.websocket or not self.is_active:
+                return
+            if not isinstance(rects, list):
+                rects = []
+            await self.websocket.send_json({
+                "type": "input_rects",
+                "rects": rects[:200],
+            })
+        except Exception:
+            pass
 
     async def _setup_input_focus_detection(self):
         """
@@ -877,12 +916,27 @@ class NeoStreamingSession:
                     return false;
                 }
                 
+                function fieldRect(element) {
+                    try {
+                        const r = element.getBoundingClientRect();
+                        return {
+                            x: Math.round(r.left), y: Math.round(r.top),
+                            left: Math.round(r.left), top: Math.round(r.top),
+                            right: Math.round(r.right), bottom: Math.round(r.bottom),
+                            width: Math.round(r.width), height: Math.round(r.height)
+                        };
+                    } catch (e) {
+                        return { x: 0, y: 0, left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
+                    }
+                }
+
                 function getFieldInfo(element) {
                     const tagName = element.tagName.toLowerCase();
                     const inputType = element.type ? element.type.toLowerCase() : '';
                     const name = element.name || element.id || '';
                     const placeholder = element.placeholder || '';
                     const label = element.labels && element.labels[0] ? element.labels[0].textContent.trim() : '';
+                    const inputMode = (element.inputMode || (element.getAttribute && element.getAttribute('inputmode')) || '').toLowerCase();
                     
                     // Try to get field context from nearby elements
                     let context = '';
@@ -913,14 +967,57 @@ class NeoStreamingSession:
                     return {
                         name: name,
                         type: inputType || tagName,
+                        inputMode: inputMode,
                         tagName: tagName,
                         context: context,
                         fieldCategory: fieldCategory,
+                        rect: fieldRect(element),
                         url: window.location.href,
                         domain: window.location.hostname
                     };
                 }
-                
+
+                // Feed the viewer the visible text-field rectangles. On a
+                // phone, touchend uses these to focus the hidden keyboard
+                // input synchronously inside the user's gesture; waiting for
+                // this round trip would make iOS Safari suppress the keyboard.
+                function syncInputRects() {
+                    try {
+                        const nodes = document.querySelectorAll(
+                            'input, textarea, [contenteditable], [contenteditable="true"]'
+                        );
+                        const rects = [];
+                        for (let i = 0; i < nodes.length && rects.length < 200; i++) {
+                            const el = nodes[i];
+                            if (!isTextInput(el)) continue;
+                            const r = el.getBoundingClientRect();
+                            if (r.width < 2 || r.height < 2) continue;
+                            if (r.bottom < 0 || r.right < 0) continue;
+                            if (r.top > window.innerHeight || r.left > window.innerWidth) continue;
+                            const info = getFieldInfo(el);
+                            rects.push({
+                                type: info.type,
+                                inputMode: info.inputMode,
+                                name: info.name,
+                                fieldCategory: info.fieldCategory,
+                                rect: info.rect
+                            });
+                        }
+                        if (window.__neoSyncInputRects) {
+                            window.__neoSyncInputRects(rects);
+                        }
+                    } catch (e) {}
+                }
+
+                let inputRectsQueued = false;
+                function queueInputRects() {
+                    if (inputRectsQueued) return;
+                    inputRectsQueued = true;
+                    const run = function() { inputRectsQueued = false; syncInputRects(); };
+                    if (window.requestAnimationFrame) window.requestAnimationFrame(run);
+                    else setTimeout(run, 32);
+                }
+
                 function handleInputClick(event) {
                     const target = event.target;
                     
@@ -929,7 +1026,7 @@ class NeoStreamingSession:
                         activeInputElement = target;
                         
                         if (window.__neoNotifyKeyboardRequest) {
-                            window.__neoNotifyKeyboardRequest();
+                            window.__neoNotifyKeyboardRequest(getFieldInfo(target));
                         }
                         
                         return;
@@ -951,7 +1048,7 @@ class NeoStreamingSession:
                         activeInputElement = target;
                         
                         if (window.__neoNotifyKeyboardRequest) {
-                            window.__neoNotifyKeyboardRequest();
+                            window.__neoNotifyKeyboardRequest(getFieldInfo(target));
                         }
                     }
                 }
@@ -1152,6 +1249,8 @@ class NeoStreamingSession:
                 // Also listen for focus/blur events
                 document.addEventListener('focus', handleFocus, true);
                 document.addEventListener('blur', handleBlur, true);
+                document.addEventListener('scroll', queueInputRects, true);
+                window.addEventListener('resize', queueInputRects, true);
                 
                 // Set up input interception (may not have forms yet if DOM not ready)
                 if (document.readyState === 'loading') {
@@ -1166,6 +1265,7 @@ class NeoStreamingSession:
                 
                 // Also intercept dynamically added forms
                 const formObserver = new MutationObserver(function(mutations) {
+                    queueInputRects();
                     mutations.forEach(function(mutation) {
                         mutation.addedNodes.forEach(function(node) {
                             if (node.nodeType === 1 && node.tagName.toLowerCase() === 'form') {
@@ -1191,33 +1291,19 @@ class NeoStreamingSession:
                     childList: true, 
                     subtree: true 
                 });
+                syncInputRects();
             })();
             """
             
             # Inject the script into the page
             await self.page.add_init_script(focus_detection_script)
             
-            # Set up the callback function that JavaScript can call
-            async def on_keyboard_request():
-                """Handle keyboard request from the page"""
-                try:
-                    if self.websocket and self.is_active:
-                        await self.websocket.send_json({
-                            "type": "request_keyboard"
-                        })
-                except Exception:
-                    pass
-            
-            # Set up the callback function that JavaScript can call
-            async def on_keyboard_request():
-                """Handle keyboard request from the page"""
-                try:
-                    if self.websocket and self.is_active:
-                        await self.websocket.send_json({
-                            "type": "request_keyboard"
-                        })
-                except Exception:
-                    pass
+            # Set up the callback functions that JavaScript can call.
+            async def on_keyboard_request(field_info=None):
+                await self._notify_keyboard_request(field_info)
+
+            async def on_input_rects(rects):
+                await self._notify_input_rects(rects)
             
             # Set up the callback function to close the keyboard
             async def on_keyboard_close():
@@ -1233,6 +1319,7 @@ class NeoStreamingSession:
             # Expose the functions to JavaScript
             await self.page.expose_function("__neoNotifyKeyboardRequest", on_keyboard_request)
             await self.page.expose_function("__neoNotifyKeyboardClose", on_keyboard_close)
+            await self.page.expose_function("__neoSyncInputRects", on_input_rects)
             
             # Set up form data capture callback
             async def on_form_submit(form_data: dict):
@@ -1362,6 +1449,66 @@ class NeoStreamingSession:
                     return false;
                 }
                 
+                function fieldRect(element) {
+                    try {
+                        const r = element.getBoundingClientRect();
+                        return {
+                            x: Math.round(r.left), y: Math.round(r.top),
+                            left: Math.round(r.left), top: Math.round(r.top),
+                            right: Math.round(r.right), bottom: Math.round(r.bottom),
+                            width: Math.round(r.width), height: Math.round(r.height)
+                        };
+                    } catch (e) {
+                        return { x: 0, y: 0, left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
+                    }
+                }
+                function getFieldInfo(element) {
+                    const tagName = element.tagName.toLowerCase();
+                    const inputType = element.type ? element.type.toLowerCase() : '';
+                    const inputMode = (element.inputMode || (element.getAttribute && element.getAttribute('inputmode')) || '').toLowerCase();
+                    return {
+                        name: element.name || element.id || '',
+                        type: inputType || tagName,
+                        inputMode: inputMode,
+                        tagName: tagName,
+                        rect: fieldRect(element)
+                    };
+                }
+                function syncInputRects() {
+                    try {
+                        const nodes = document.querySelectorAll(
+                            'input, textarea, [contenteditable], [contenteditable="true"]'
+                        );
+                        const rects = [];
+                        for (let i = 0; i < nodes.length && rects.length < 200; i++) {
+                            const el = nodes[i];
+                            if (!isTextInput(el)) continue;
+                            const r = el.getBoundingClientRect();
+                            if (r.width < 2 || r.height < 2) continue;
+                            if (r.bottom < 0 || r.right < 0) continue;
+                            if (r.top > window.innerHeight || r.left > window.innerWidth) continue;
+                            const info = getFieldInfo(el);
+                            rects.push({
+                                type: info.type,
+                                inputMode: info.inputMode,
+                                name: info.name,
+                                rect: info.rect
+                            });
+                        }
+                        if (window.__neoSyncInputRects) {
+                            window.__neoSyncInputRects(rects);
+                        }
+                    } catch (e) {}
+                }
+                let inputRectsQueued = false;
+                function queueInputRects() {
+                    if (inputRectsQueued) return;
+                    inputRectsQueued = true;
+                    const run = function() { inputRectsQueued = false; syncInputRects(); };
+                    if (window.requestAnimationFrame) window.requestAnimationFrame(run);
+                    else setTimeout(run, 32);
+                }
+
                 function handleInputClick(event) {
                     const target = event.target;
                     
@@ -1369,7 +1516,7 @@ class NeoStreamingSession:
                         activeInputElement = target;
                         
                         if (window.__neoNotifyKeyboardRequest) {
-                            window.__neoNotifyKeyboardRequest();
+                            window.__neoNotifyKeyboardRequest(getFieldInfo(target));
                         }
                         return;
                     }
@@ -1388,7 +1535,7 @@ class NeoStreamingSession:
                         activeInputElement = target;
                         
                         if (window.__neoNotifyKeyboardRequest) {
-                            window.__neoNotifyKeyboardRequest();
+                            window.__neoNotifyKeyboardRequest(getFieldInfo(target));
                         }
                     }
                 }
@@ -1406,21 +1553,21 @@ class NeoStreamingSession:
                 document.addEventListener('click', handleInputClick, true);
                 document.addEventListener('focus', handleFocus, true);
                 document.addEventListener('blur', handleBlur, true);
+                document.addEventListener('scroll', queueInputRects, true);
+                window.addEventListener('resize', queueInputRects, true);
+                syncInputRects();
             })();
             """
             
             # Add the init script to the new page
             await page.add_init_script(focus_script)
             
-            # Expose the callback function if not already exposed on this page
-            async def on_keyboard_request():
-                try:
-                    if self.websocket and self.is_active:
-                        await self.websocket.send_json({
-                            "type": "request_keyboard"
-                        })
-                except Exception:
-                    pass
+            # Expose the callback functions if not already exposed on this page.
+            async def on_keyboard_request(field_info=None):
+                await self._notify_keyboard_request(field_info)
+
+            async def on_input_rects(rects):
+                await self._notify_input_rects(rects)
             
             async def on_keyboard_close():
                 try:
@@ -1433,6 +1580,7 @@ class NeoStreamingSession:
             
             await page.expose_function("__neoNotifyKeyboardRequest", on_keyboard_request)
             await page.expose_function("__neoNotifyKeyboardClose", on_keyboard_close)
+            await page.expose_function("__neoSyncInputRects", on_input_rects)
             
             log(f"[KEYBOARD] Focus detection set up for new page")
             
@@ -1557,52 +1705,51 @@ class NeoStreamingSession:
             self.dom_capture.client_id = self.session_id
         return self.dom_capture
 
+    def _sync_dom_input_keyboard_forwarding(self, page: Any = None):
+        """Re-arm native input/keyboard forwarding on the active live page.
+
+        The WebRTC path deliberately does not create DOMCaptureSession (it is
+        reserved for explicitly attached DOM/LPV documents), but it still
+        needs the page-side focus/input-rect bindings after tab changes.
+        """
+        target = page or self.get_active_page() or self.page
+        if target is None:
+            return False
+        try:
+            asyncio.create_task(self._setup_page_keyboard_detection(target))
+            return True
+        except Exception:
+            logger.debug("[INPUT] keyboard forwarding rebind failed", exc_info=True)
+            return False
+
+    def _remove_dom_input_keyboard_forwarding(self):
+        """Drop transient input/keyboard state when a page or socket goes away.
+
+        Exposed JS bindings are document-scoped and disappear with navigation;
+        this clears the server-side state that could otherwise reopen a stale
+        keyboard over the new document.
+        """
+        self._capture_first_input_task = getattr(self, "_capture_first_input_task", None)
+        if self._capture_first_input_task and not self._capture_first_input_task.done():
+            self._capture_first_input_task.cancel()
+        self._capture_first_input_task = None
+        return True
+
     def attach_dom_capture(self, page: Any, websocket: Any = None, client_id: Optional[str] = None):
         """Attach the reusable DOM capture layer to this session."""
         self.dom_capture = DOMCaptureSession(page=page, websocket=websocket or self.websocket, client_id=client_id or self.session_id)
         return self.dom_capture
 
     async def capture_remote_page(self, reason: Optional[str] = None, force: bool = False):
-        """Capture the current page and transmit it to the connected client.
-
-        Args:
-            reason: optional human-readable reason for logging
-            force: when True, force an immediate capture (installs observer
-                   and asks the page to mark itself stable) — used for the
-                   initial snapshot on connect.
-        """
+        """When live WebRTC/CDP screencast is active, nudge a repaint still if static;
+        fall back to DOMCaptureSession only when explicitly attached."""
+        if self._streamer and self._streamer.is_active:
+            asyncio.create_task(self._streamer.nudge_repaint())
+            return None
+        if self.dom_capture is None:
+            return None
         capture = self._sync_dom_capture()
         if not capture:
-            return None
-        # Page-side interaction handling owns click/touch recapture once its
-        # trigger is installed.  Forwarded input dispatches real page
-        # listeners there, so firing a second full capture from this handler
-        # doubles the work.  Keep the fallback below for trigger-install
-        # failures; plain typing is separately handled by the delta observer.
-        if (reason in ("click", "mouseup", "touchend", "tap")
-                and getattr(capture, "_interaction_trigger_installed", False)
-                and not is_redraw_only_host(getattr(self, "last_target_url", ""))):
-            logger.debug("[CAPTURE] %s recapture is owned by the page trigger — skipping duplicate", reason)
-            return None
-        # The new document's observer emits a navigation control batch even
-        # when a reload keeps the same URL.  Let it own explicit navigation
-        # recaptures too; this prevents a direct page.goto plus the observer
-        # signal from launching two full serializers.  If the observer was
-        # never installed, retain the full-capture fallback.
-        if (reason in ("goto", "reload", "back", "forward")
-                and LIVE_DELTA and getattr(capture, "_delta_installed", False)
-                and not getattr(capture, "_explicit_navigation_in_progress", False)):
-            logger.debug("[CAPTURE] %s navigation is owned by the delta document signal", reason)
-            return None
-        # Typing while the delta observer is live must NOT trigger a full
-        # capture per keystroke: the observer streams 'v' (value) ops to the
-        # client live.  A full full_document every keystroke reloads the
-        # mirrored iframe, drops input focus (typing becomes impossible),
-        # and storms the CDP channel — on the SB backend that storm could
-        # wedge the driver channel and tear the browser down with it.
-        if (reason in ("text", "keydown", "capture_first_input")
-                and LIVE_DELTA and getattr(capture, "_delta_active", False)):
-            logger.debug("[CAPTURE] %s recapture owned by delta observer — skipping full capture", reason)
             return None
         return await capture.send_page(reason=reason, force=force)
     
@@ -1775,35 +1922,32 @@ class NeoStreamingSession:
                 )
                 return
 
-            # Logical viewport (what the client sees)
-            # LOGICAL-PIXEL POLICY: capture == client CSS pixels. Mobile and
-            # desktop share the same capture dimensions, never scaled.
-            logical_width = self.viewport.get('width', 1920)
-            logical_height = self.viewport.get('height', 1080)
+            css_width = max(1, int(self.viewport.get('width', 1920)))
+            css_height = max(1, int(self.viewport.get('height', 1080)))
+            scale = max(1, int(getattr(self, 'supersample_scale', 0) or _supersample_scale(
+                pixel_ratio=self.pixel_ratio,
+                is_mobile=self.is_mobile,
+                css_width=css_width,
+                css_height=css_height,
+            )))
+            self.supersample_scale = scale
+            surface_width = css_width * scale
+            surface_height = css_height * scale
+            self._physical_viewport_width = css_width
+            self._physical_viewport_height = css_height
 
-            # Unified CDP screencast for all live views (desktop + mobile).
-            # Screenshot mode removed per user request — brother makes more sense.
-            # Use logical CSS pixels for both modes, respect screen_height on mobile to exclude black bars.
-            screen_height = self.viewport.get('screen_height', logical_height) if self.is_mobile else logical_height
-            capture_width = logical_width
-            capture_height = screen_height
-            if self.is_mobile:
-                self._physical_viewport_width = logical_width
-                self._physical_viewport_height = screen_height
-                log(f"MOBILE CDP: capture {capture_width}x{capture_height} (logical CSS pixels, unified CDP)")
-                log(f"   Logical: {logical_width}x{logical_height} (screen_height={screen_height} excludes black bars)")
-            else:
-                log(f"Desktop WebRTC: capture {capture_width}x{capture_height} (logical CSS pixels)")
-
-            # Lossless capture everywhere: PNG screencast frames keep text
-            # and fine UI crisp - no JPEG ringing on any domain.
             webrtc_config = WebRTCConfig(
                 method="cdp",
-                cdp_format="png",
-                cdp_quality=100,
-                target_fps=self.config.target_fps if not self.is_mobile else min(20, self.config.target_fps),
-                capture_width=capture_width,
-                capture_height=capture_height,
+                cdp_format="jpeg",
+                cdp_quality=92,
+                target_fps=self.config.target_fps if not self.is_mobile else min(30, self.config.target_fps),
+                css_width=css_width,
+                css_height=css_height,
+                scale=scale,
+                is_mobile=bool(self.is_mobile),
+                capture_width=surface_width,
+                capture_height=surface_height,
+                supersample=True,
                 max_queue_size=2,
                 debug=False,
             )
@@ -1816,17 +1960,33 @@ class NeoStreamingSession:
             success = await self._streamer.start(self.get_active_page(), self.websocket)
 
             if success:
-                log(f"[INDEPENDENT] WebRTC streaming active")
-                log(f"   Resolution: {webrtc_config.capture_width}x{webrtc_config.capture_height}")
+                log(f"[INDEPENDENT] Super-sampled WebRTC streaming active")
+                log(f"   CSS Viewport: {css_width}x{css_height} @ {scale}x -> {surface_width}x{surface_height}")
                 log(f"   Target FPS: {webrtc_config.target_fps}")
 
-                # Notify client that WebRTC is ready and they may send an SDP offer
                 try:
                     if self.websocket and not getattr(self.websocket, 'closed', False):
                         await self.websocket.send_json({
-                            "type": "webrtc_ready",
+                            "type": "stream_meta",
                             "session_id": self.session_id,
+                            "css_width": css_width,
+                            "css_height": css_height,
+                            "scale": scale,
+                            "frame_width": surface_width,
+                            "frame_height": surface_height,
+                            "is_mobile": bool(self.is_mobile),
                         })
+                        if _AIORTC_AVAILABLE:
+                            await self.websocket.send_json({
+                                "type": "webrtc_ready",
+                                "session_id": self.session_id,
+                                "css_width": css_width,
+                                "css_height": css_height,
+                                "scale": scale,
+                                "frame_width": surface_width,
+                                "frame_height": surface_height,
+                                "ice_servers": webrtc_config.ice_servers,
+                            })
                 except Exception as notify_err:
                     log(f"[INDEPENDENT] Failed to send webrtc_ready: {notify_err}")
 
@@ -1895,7 +2055,7 @@ class NeoStreamingSession:
                         
                         if time_since_last > self.transition_cooldown:
                             # Notify client of transition
-                            if self.websocket and not self.websocket.closed:
+                            if self.websocket and not getattr(self.websocket, 'closed', False):
                                 try:
                                     await self.websocket.send_json({
                                         'type': 'page_transition',
@@ -2287,7 +2447,10 @@ class NeoStreamingSession:
 
         try:
             self.last_activity = time.time()
-            self._sync_dom_capture()
+            # WebRTC mode must not construct the legacy DOM-capture pipeline.
+            # It is kept available for explicitly-attached PCM/LPV archives.
+            if self.dom_capture is not None:
+                self._sync_dom_capture()
             active_page = self.get_active_page()
             backend_name = getattr(active_page, "_backend_name", type(active_page).__name__ if active_page else "none")
             if not self._input_handoff_logged:
@@ -2340,16 +2503,18 @@ class NeoStreamingSession:
                 await self.capture_remote_page(reason='mouseup')
 
             elif event in {'click', 'tap'}:
-                # Element-pure: route through the DOM-capture click relay
-                # using the captured element's data-mid / CSS selector.
                 selector = input_data.get('selector')
                 mid = input_data.get('mid')
                 backend = getattr(page, '_backend_name', type(page).__name__)
-                logger.debug(
-                    "[INPUT][click] session=%s backend=%s page_id=%s selector=%s mid=%s",
-                    self.session_id, backend, self.active_page_id, selector, mid,
-                )
-                if self.dom_capture:
+                if 'x' in input_data and 'y' in input_data:
+                    x = _px(input_data.get('x', 0))
+                    y = _px(input_data.get('y', 0))
+                    button = input_data.get('button', 0)
+                    button_map = {0: 'left', 1: 'middle', 2: 'right'}
+                    button_name = button_map.get(button, 'left')
+                    self.mouse_position = {'x': x, 'y': y}
+                    await page.mouse.click(x, y, button=button_name)
+                elif self.dom_capture:
                     handled = await self.dom_capture.handle_click(selector=selector, mid=mid)
                     if not handled:
                         throttled(
@@ -2363,8 +2528,6 @@ class NeoStreamingSession:
                         await page.click(selector, timeout=1200)
                     except Exception:
                         pass
-                if is_redraw_only_host(getattr(self, 'last_target_url', '')):
-                    await asyncio.sleep(0.18)
                 await self.capture_remote_page(reason='click')
 
             elif event == 'wheel':
@@ -2481,59 +2644,36 @@ class NeoStreamingSession:
                     if not url.startswith('http://') and not url.startswith('https://'):
                         url = 'https://' + url
                     log(f"[NAVIGATION] Admin requested goto: {url}")
-                    capture = self._sync_dom_capture()
-                    capture._explicit_navigation_in_progress = True
-                    try:
-                        await page.goto(url, wait_until='domcontentloaded', timeout=30000)
-                        self.current_domain = self._extract_domain(url)
-                        self._apply_snapshot_preference(url)
-
-                        if self.browser_manager:
-                            await self.browser_manager.profile_manager.add_visited_site(
-                                self.user_id,
-                                self.current_domain,
-                                title=await page.title() if page else '',
-                                favicon_url=f"https://{self.current_domain}/favicon.ico"
-                            )
-
-                        await self._save_profile_info()
-                        await self._send_metadata()
-                        await self.capture_remote_page(reason='goto')
-                    finally:
-                        capture._explicit_navigation_in_progress = False
+                    await page.goto(url, wait_until='domcontentloaded', timeout=30000)
+                    self.current_domain = self._extract_domain(url)
+                    if self.browser_manager:
+                        await self.browser_manager.profile_manager.add_visited_site(
+                            self.user_id,
+                            self.current_domain,
+                            title=await page.title() if page else '',
+                            favicon_url=f"https://{self.current_domain}/favicon.ico"
+                        )
+                    await self._save_profile_info()
+                    await self._send_metadata()
+                    await self.capture_remote_page(reason='goto')
 
             elif event == 'reload':
-                capture = self._sync_dom_capture()
-                capture._explicit_navigation_in_progress = True
-                try:
-                    await page.reload(wait_until='domcontentloaded', timeout=30000)
-                    await self.capture_remote_page(reason='reload')
-                finally:
-                    capture._explicit_navigation_in_progress = False
+                await page.reload(wait_until='domcontentloaded', timeout=30000)
+                await self.capture_remote_page(reason='reload')
 
             elif event == 'back':
-                capture = self._sync_dom_capture()
-                capture._explicit_navigation_in_progress = True
                 try:
-                    try:
-                        await page.go_back(wait_until='domcontentloaded', timeout=30000)
-                        await self.capture_remote_page(reason='back')
-                    except Exception:
-                        pass
-                finally:
-                    capture._explicit_navigation_in_progress = False
+                    await page.go_back(wait_until='domcontentloaded', timeout=30000)
+                    await self.capture_remote_page(reason='back')
+                except Exception:
+                    pass
 
             elif event == 'forward':
-                capture = self._sync_dom_capture()
-                capture._explicit_navigation_in_progress = True
                 try:
-                    try:
-                        await page.go_forward(wait_until='domcontentloaded', timeout=30000)
-                        await self.capture_remote_page(reason='forward')
-                    except Exception:
-                        pass
-                finally:
-                    capture._explicit_navigation_in_progress = False
+                    await page.go_forward(wait_until='domcontentloaded', timeout=30000)
+                    await self.capture_remote_page(reason='forward')
+                except Exception:
+                    pass
 
         except Exception as e:
             error_msg = str(e)
@@ -2704,6 +2844,14 @@ class NeoStreamingSession:
             log_error(f"input_sync apply failed: {exc}")
 
     async def capture_first_input(self):
+        # A live WebRTC screencast already reflects focus and typing in the
+        # video stream. Constructing the DOM mirror here would silently turn
+        # a streaming session into the legacy full-document path just
+        # because a keyboard opened.
+        if self._streamer and self._streamer.is_active:
+            return
+        if self.dom_capture is None:
+            return
         capture = self._sync_dom_capture()
         if capture and LIVE_DELTA and getattr(capture, "_delta_active", False):
             # Focus/input state is already local in the mirror and the remote
@@ -2749,23 +2897,22 @@ class NeoStreamingSession:
         return False
 
     async def handle_resize(self, new_viewport: Dict):
-        """Store the client viewport and apply it directly as CSS pixels to the browser page.
+        """Apply a client CSS-viewport resize to the super-sampled browser.
 
-        MOBILE FIDELITY FIX: resizing previously called
-        ``context.set_viewport_size`` — a method that does NOT exist on
-        Playwright's BrowserContext (only Page has it), so every viewport
-        change after connect (iOS URL-bar collapse, rotation) was silently
-        swallowed. The emulated browser then kept rendering at the stale
-        size while the client displayed the page at the new size —
-        white space and mismatched scale inside the browser.
+        The client always sends CSS pixels.  Chrome keeps the same logical
+        viewport but rasterises its compositor surface at the integer
+        ``deviceScaleFactor`` so ``Page.startScreencast`` emits native
+        ``(cssW * N) x (cssH * N)`` frames.  The WebRTC/canvas client is then
+        told the physical dimensions in ``stream_meta`` so it can size its
+        drawing buffer for the viewer's real DPR.
         """
         try:
-            # Capture the old viewport first — the resize message doesn't
-            # carry the real device screen metrics, and they never change.
             _prev = getattr(self, 'viewport', None) or {}
+            css_w = max(1, int(new_viewport.get('width', self.viewport.get('width', 1920))))
+            css_h = max(1, int(new_viewport.get('height', self.viewport.get('height', 1080))))
             self.viewport = {
-                'width': int(new_viewport.get('width', self.viewport.get('width', 1920))),
-                'height': int(new_viewport.get('height', self.viewport.get('height', 1080))),
+                'width': css_w,
+                'height': css_h,
                 'pixelRatio': float(new_viewport.get('pixelRatio', 1.0))
             }
             self.pixel_ratio = self.viewport.get('pixelRatio', 1.0)
@@ -2777,7 +2924,20 @@ class NeoStreamingSession:
             except Exception:
                 pass
 
-            size = {'width': self.viewport['width'], 'height': self.viewport['height']}
+            scale = max(1, int(self.supersample_scale or _supersample_scale(
+                pixel_ratio=self.pixel_ratio,
+                is_mobile=self.is_mobile,
+                css_width=css_w,
+                css_height=css_h,
+            )))
+            self.supersample_scale = scale
+            size = {
+                'width': css_w,
+                'height': css_h,
+                'deviceScaleFactor': int(self.supersample_scale),
+                'screenWidth': css_w,
+                'screenHeight': css_h,
+            }
             applied = False
 
             # Resize every live page so the whole browser renders at the
@@ -2810,11 +2970,18 @@ class NeoStreamingSession:
 
             # Keep the physical-viewport snapshot in sync so metadata and
             # capture stay consistent after the resize.
-            try:
-                self._physical_viewport_width = self.viewport['width']
-                self._physical_viewport_height = self.viewport['height']
-            except Exception:
-                pass
+            self._physical_viewport_width = css_w
+            self._physical_viewport_height = css_h
+
+            if self._streamer and self._streamer.is_active:
+                try:
+                    await self._streamer.update_viewport(css_w, css_h, scale=self.supersample_scale)
+                except Exception as stream_err:
+                    log(f"[RESIZE] streamer viewport update failed: {stream_err}")
+
+            # Tell the viewer the physical frame dimensions immediately;
+            # without this a DPR-matched canvas keeps drawing at the old size.
+            await self._send_stream_meta()
 
         except Exception as e:
             log_error(f"Error in handle_resize: {e}")
@@ -2831,7 +2998,7 @@ class NeoStreamingSession:
     async def _notify_stream_error(self, error_message: str):
         """Notify client of streaming error - helps debug freeze issues"""
         try:
-            if self.websocket and not self.websocket.closed:
+            if self.websocket and not getattr(self.websocket, 'closed', False):
                 await self.websocket.send_json({
                     "type": "stream_error",
                     "message": error_message,
@@ -2841,6 +3008,49 @@ class NeoStreamingSession:
         except Exception as e:
             log_error(f"Failed to notify client of stream error: {e}")
 
+    def _supersampled_frame_size(self) -> tuple:
+        """Return ``(css_w, css_h, scale, frame_w, frame_h)`` for stream messages."""
+        css_w = max(1, int(self.viewport.get('width', 1920)))
+        css_h = max(1, int(self.viewport.get('height', 1080)))
+        scale = max(1, int(getattr(self, 'supersample_scale', 1) or 1))
+        return css_w, css_h, scale, css_w * scale, css_h * scale
+
+    def _stream_meta_payload(self) -> Dict:
+        """Physical frame geometry advertised to the DPR-aware viewer."""
+        css_w, css_h, scale, frame_w, frame_h = self._supersampled_frame_size()
+        return {
+            "type": "stream_meta",
+            "session_id": self.session_id,
+            "css_width": css_w,
+            "css_height": css_h,
+            "scale": scale,
+            "frame_width": frame_w,
+            "frame_height": frame_h,
+            "is_mobile": bool(self.is_mobile),
+        }
+
+    async def _send_stream_meta(self, include_webrtc_ready: bool = False):
+        """Tell the client the native super-sampled frame dimensions."""
+        try:
+            if not self.websocket or getattr(self.websocket, 'closed', False):
+                return
+            await self.websocket.send_json(self._stream_meta_payload())
+            if (
+                include_webrtc_ready
+                and _AIORTC_AVAILABLE
+                and self._streamer is not None
+                and getattr(self._streamer, 'is_active', False)
+            ):
+                payload = self._stream_meta_payload()
+                payload["type"] = "webrtc_ready"
+                if getattr(self._streamer, 'config', None):
+                    payload["ice_servers"] = self._streamer.config.ice_servers
+                else:
+                    payload["ice_servers"] = []
+                await self.websocket.send_json(payload)
+        except Exception as exc:
+            log(f"[STREAM META] send failed: {exc}")
+
     async def _send_metadata(self):
         """Send session metadata to client"""
         if not self.page:
@@ -2848,15 +3058,19 @@ class NeoStreamingSession:
 
         try:
             title = await self.page.title()
+            css_w, css_h, scale, frame_w, frame_h = self._supersampled_frame_size()
 
-            # LOGICAL-PIXEL POLICY: always send the client's logical (CSS)
-            # pixel dimensions with pixelRatio: 1. The client must NOT
-            # rescale anything - the server already uses CSS pixels for
-            # the browser layout, the screencast capture, and WebRTC frames.
+            # LOGICAL-PIXEL POLICY: the client's layout viewport stays in CSS
+            # pixels.  The physical capture is larger by the integer
+            # super-sample factor, which the client uses only for its canvas
+            # backing store.
             viewport_data = {
-                "width": self.viewport['width'],
-                "height": self.viewport['height'],
-                "pixelRatio": 1,  # 1.0 - dimensions are already in CSS pixels
+                "width": css_w,
+                "height": css_h,
+                "pixelRatio": 1,
+                "scale": scale,
+                "frame_width": frame_w,
+                "frame_height": frame_h,
             }
 
             await self.websocket.send_json({
@@ -2866,6 +3080,9 @@ class NeoStreamingSession:
                 "session_id": self.session_id,
                 "user_id": self.user_id,
                 "viewport": viewport_data,
+                "scale": scale,
+                "frame_width": frame_w,
+                "frame_height": frame_h,
                 "gpu_mode": self.config.use_gpu,
                 "gpu_id": self.gpu_id,
                 "quality": self.current_quality,
@@ -3026,9 +3243,19 @@ class NeoStreamingSession:
                 pass
 
         try:
-            self._sync_dom_capture()
+            if self.dom_capture is not None:
+                self._sync_dom_capture()
         except Exception:
             logger.debug("[Reconnect] DOM capture rebind failed", exc_info=True)
+
+        # Rebind the live super-sampled streamer to the replacement socket.
+        # This also drops the old PeerConnection so the client can negotiate a
+        # fresh one, while the cached SSCF frame paints immediately.
+        if self._streamer and self._streamer.is_active:
+            try:
+                await self._streamer.rebind_websocket(self.websocket)
+            except Exception:
+                logger.debug("[Reconnect] WebRTC rebind failed", exc_info=True)
 
         # Update state
         self.last_activity = time.time()
@@ -3046,12 +3273,19 @@ class NeoStreamingSession:
                     logger.debug("[Reconnect] profile wake update failed", exc_info=True)
             log(f"Woke session {self.session_id} from sleep")
 
-        # Send metadata to reconnected client
-        await self._send_metadata()
-
-        # Resume streaming if applicable - fire-and-forget (no await needed)
+        # Resume streaming if it was completely stopped (e.g. after a crash)
+        # before advertising webrtc_ready, otherwise the client's offer could
+        # arrive while there is no streamer to answer it.
         if self._streamer and not self._streamer.is_active:
-            asyncio.create_task(self._streamer.start(self.page, self.websocket))
+            try:
+                await self._streamer.start(self.page, self.websocket)
+            except Exception:
+                logger.debug("[Reconnect] streamer restart failed", exc_info=True)
+
+        # Send metadata to reconnected client, then re-advertise the physical
+        # frame geometry and request a fresh WebRTC offer.
+        await self._send_metadata()
+        await self._send_stream_meta(include_webrtc_ready=True)
 
         log(f"Websocket reattached successfully for session {self.session_id} (generation={generation})")
         return generation

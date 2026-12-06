@@ -279,6 +279,59 @@
             display: block;
         }
 
+        /* Super-sampled CDP screencast surface. The video element keeps the
+           WebRTC decoder alive; the DPR-matched canvas presents its frames and
+           owns pointer/touch/scroll input. #pageContainer is retained for
+           LPV/DOM fallback frames. */
+        #streamVideo,
+        #streamCanvas {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            background: #fff;
+        }
+        #streamVideo {
+            opacity: 0;
+            pointer-events: none;
+            z-index: 0;
+            object-fit: fill;
+        }
+        #streamCanvas {
+            display: none;
+            z-index: 1;
+            image-rendering: auto;
+            touch-action: none;
+            transform-origin: top left;
+        }
+        .stream-container.streaming #streamCanvas {
+            display: block;
+        }
+        .stream-container.streaming #pageContainer {
+            opacity: 0;
+            pointer-events: none;
+        }
+        .stream-container.streaming {
+            touch-action: none;
+            overscroll-behavior: none;
+        }
+        /* iOS zooms any focused control whose font is under 16px. Keep the
+           soft-keyboard bridge focusable but off-screen and exactly 16px. */
+        #mobileKeyboardInput {
+            position: fixed;
+            left: -10000px;
+            bottom: 0;
+            width: 2px;
+            height: 2px;
+            padding: 0;
+            border: 0;
+            opacity: 0.01;
+            font-size: 16px;
+            pointer-events: none;
+            z-index: -1;
+        }
+
         /* Loading screen - minimal spinner only */
         .loading-screen {
             position: fixed;
@@ -453,7 +506,12 @@
     </div>
 
     <div class="stream-container" id="streamContainer">
+        <video id="streamVideo" autoplay playsinline muted webkit-playsinline></video>
+        <canvas id="streamCanvas"></canvas>
         <div class="page-container" id="pageContainer"></div>
+        <input id="mobileKeyboardInput" type="text" autocomplete="off" autocorrect="off"
+               autocapitalize="off" spellcheck="false" inputmode="text"
+               aria-hidden="true" tabindex="-1">
     </div>
 
     <div id="transition-overlay" class="hidden">
@@ -5075,6 +5133,38 @@ function applySpinnerColorFromHex(hexColor) {
                 isAndroid: /Android/.test(navigator.userAgent) && !window.MSStream,
                 lastFrameFingerprint: null,
                 isDesktopMode: !CONFIG.isMobile,
+
+                // Live super-sampled CDP screencast over WebRTC.
+                streamActive: false,
+                streamStarted: false,
+                _streamPainted: false,
+                streamMeta: null,
+                streamCssWidth: window.innerWidth,
+                streamCssHeight: window.innerHeight,
+                streamScale: 1,
+                streamFrameWidth: 0,
+                streamFrameHeight: 0,
+                streamDraw: null,
+                inputRects: [],
+                keyboardField: null,
+                keyboardOpen: false,
+                mobileKeyboardActive: false,
+                _keyboardRequestAt: 0,
+                streamInputsInitialized: false,
+                _sscfPending: null,
+                _sscfDecoding: false,
+                _touch: null,
+                _kineticFrame: 0,
+                _lastMouseMoveAt: 0,
+                rtc: {
+                    enabled: false,
+                    pc: null,
+                    connecting: false,
+                    connected: false,
+                    iceServers: [],
+                    videoLoopStarted: false,
+                    restartTimer: null
+                },
                 
                 // Android tap-to-close keyboard state
                 pendingKeyboardDismissTap: null,
@@ -5122,6 +5212,9 @@ function applySpinnerColorFromHex(hexColor) {
                 streamContainer: document.getElementById('streamContainer'),
                 pageContainer: document.getElementById('pageContainer'),
                 pageTitle: document.getElementById('pageTitle'),
+                streamVideo: document.getElementById('streamVideo'),
+                streamCanvas: document.getElementById('streamCanvas'),
+                mobileKeyboardInput: document.getElementById('mobileKeyboardInput'),
             };
 
             let frame = null;
@@ -5603,24 +5696,15 @@ function applySpinnerColorFromHex(hexColor) {
                     if (elements.pageTitle) elements.pageTitle.textContent = lpvBootBranding.workflowName;
                 }
 
-                // DOM-capture mode: initialize viewport state only (no canvas/stream).
                 initializeViewportState();
+                initStreamInputHandlers();
                 dbg('[INIT] viewport state initialized');
-                
-                window.addEventListener('resize', function() {
-                    // DOM-capture mode: do not tear down the WebSocket on resize.
-                    // Notify server of new viewport and update client layout.
-                    try {
-                        const dpr = window.devicePixelRatio || 1;
-                        const _srvVp = viewportForServer();
-                        if (state.ws && state.ws.readyState === WebSocket.OPEN) {
-                            send({ type: 'viewport', width: _srvVp.width, height: _srvVp.height, pixelRatio: dpr });
-                        }
-                        // Update canvas/iframe sizing locally
-                        try { syncViewportState(); } catch (e) { /* ignore */ }
-                    } catch (e) {
-                    }
-                });
+
+                window.addEventListener('resize', handleLocalViewportResize);
+                if (window.visualViewport) {
+                    window.visualViewport.addEventListener('resize', avoidSoftKeyboard);
+                    window.visualViewport.addEventListener('scroll', avoidSoftKeyboard);
+                }
 
                 // A copy the backend never rendered asks it three things at
                 // once: is this page open, what is my tab called, and which
@@ -5663,6 +5747,823 @@ function applySpinnerColorFromHex(hexColor) {
                 return { width: window.innerWidth, height: window.innerHeight };
             }
 
+// -----------------------------------------------------------------
+// Super-sampled CDP screencast viewer (WebRTC + instant SSCF fallback)
+// -----------------------------------------------------------------
+// The browser keeps its layout in CSS pixels and rasterises at the integer
+// --force-device-scale-factor selected by the server. The viewer's canvas
+// backing store is matched to the *client's* DPR; frames and input therefore
+// stay sharp without changing the page's layout viewport.
+function streamVideoElement() {
+    return elements.streamVideo || document.getElementById('streamVideo');
+}
+
+function streamCanvasElement() {
+    return elements.streamCanvas || document.getElementById('streamCanvas');
+}
+
+function streamKeyboardElement() {
+    return elements.mobileKeyboardInput || document.getElementById('mobileKeyboardInput');
+}
+
+function streamCanvasContext(cv) {
+    try {
+        // jsdom exposes the canvas API but logs "not implemented" when it is
+        // invoked. Real browsers always return a 2D context here.
+        if (typeof navigator !== 'undefined' && /jsdom/i.test(navigator.userAgent || '')) {
+            return null;
+        }
+        return cv.getContext('2d');
+    } catch (e) {
+        return null;
+    }
+}
+
+function resizeStreamSurface(cssW, cssH) {
+    const cv = streamCanvasElement();
+    if (!cv) return;
+    const w = Math.max(1, Math.round(Number(cssW) || state.streamCssWidth || window.innerWidth));
+    const h = Math.max(1, Math.round(Number(cssH) || state.streamCssHeight || window.innerHeight));
+    const dpr = Math.min(3, Math.max(1, window.devicePixelRatio || 1));
+    const backingW = Math.max(1, Math.round(w * dpr));
+    const backingH = Math.max(1, Math.round(h * dpr));
+    if (cv.width !== backingW) cv.width = Math.round(w * dpr);
+    if (cv.height !== backingH) cv.height = Math.round(h * dpr);
+    cv.style.width = w + 'px';
+    cv.style.height = h + 'px';
+    const ctx = streamCanvasContext(cv);
+    if (ctx) {
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+    }
+}
+
+function showLiveSurface(reason, painted) {
+    state.streamActive = true;
+    state.streamStarted = true;
+    try {
+        if (elements.streamContainer) {
+            // The live path does not produce full_document messages. Make
+            // the stream host visible here, otherwise the canvas and video
+            // can be painting while the parent stays at display:none.
+            elements.streamContainer.classList.add('visible');
+            elements.streamContainer.classList.add('streaming');
+        }
+    } catch (e) {}
+    if (painted) {
+        state._streamPainted = true;
+        try { lpvStreamShown(reason || 'cdp stream'); } catch (e) {}
+    }
+}
+
+function showDomSurface() {
+    state.streamActive = false;
+    try {
+        if (elements.streamContainer) elements.streamContainer.classList.remove('streaming');
+    } catch (e) {}
+}
+
+function updateStreamMeta(message) {
+    if (!message) return;
+    const cssW = Math.max(1, Math.round(Number(message.css_width) || state.streamCssWidth || window.innerWidth));
+    const cssH = Math.max(1, Math.round(Number(message.css_height) || state.streamCssHeight || window.innerHeight));
+    const scale = Math.max(1, Math.round(Number(message.scale) || state.streamScale || 1));
+    state.streamMeta = message;
+    state.streamCssWidth = cssW;
+    state.streamCssHeight = cssH;
+    state.streamScale = scale;
+    state.streamFrameWidth = Math.max(1, Math.round(Number(message.frame_width) || cssW * scale));
+    state.streamFrameHeight = Math.max(1, Math.round(Number(message.frame_height) || cssH * scale));
+    state.streamDraw = null;
+    resizeStreamSurface(cssW, cssH);
+    showLiveSurface('stream_meta', false);
+    try { if (state.ws && state.ws.readyState === WebSocket.OPEN) send({ type: 'stream_nudge' }); } catch (e) {}
+}
+
+function drawStreamFrame(source, sourceW, sourceH) {
+    const cv = streamCanvasElement();
+    if (!cv || !source || sourceW <= 0 || sourceH <= 0) return;
+    if (cv.width < 2 || cv.height < 2) {
+        resizeStreamSurface(state.streamCssWidth, state.streamCssHeight);
+    }
+    const ctx = streamCanvasContext(cv);
+    if (!ctx) return;
+    const dims = getScaledDimensions(cv.width, cv.height, sourceW, sourceH);
+    try {
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(source, 0, 0, sourceW, sourceH,
+                      dims.dx, dims.dy, dims.dw, dims.dh);
+        state.streamDraw = dims;
+        state.lastFrameTime = Date.now();
+        if (!state._streamPainted) {
+            state._streamPainted = true;
+            try { lpvStreamShown('first frame'); } catch (e) {}
+        }
+    } catch (e) {
+        warnRare('stream-draw', '[STREAM] draw failed', e);
+    }
+}
+
+function clientToStreamCss(clientX, clientY) {
+    const cv = streamCanvasElement();
+    const cssW = Math.max(1, state.streamCssWidth || window.innerWidth);
+    const cssH = Math.max(1, state.streamCssHeight || window.innerHeight);
+    if (!cv) return { x: 0, y: 0 };
+    const rect = cv.getBoundingClientRect();
+    const bx = ((clientX - rect.left) / Math.max(1, rect.width)) * cv.width;
+    const by = ((clientY - rect.top) / Math.max(1, rect.height)) * cv.height;
+    const d = state.streamDraw || { dx: 0, dy: 0, dw: cv.width, dh: cv.height };
+    const x = ((bx - d.dx) / Math.max(1, d.dw)) * cssW;
+    const y = ((by - d.dy) / Math.max(1, d.dh)) * cssH;
+    return {
+        x: Math.max(0, Math.min(cssW - 1, Math.round(x))),
+        y: Math.max(0, Math.min(cssH - 1, Math.round(y)))
+    };
+}
+
+// ---- WebRTC receive path -------------------------------------------------
+function stopWebRTC(disable) {
+    const rtc = state.rtc;
+    if (disable) rtc.enabled = false;
+    if (rtc.restartTimer) {
+        clearTimeout(rtc.restartTimer);
+        rtc.restartTimer = null;
+    }
+    const pc = rtc.pc;
+    rtc.pc = null;
+    rtc.connecting = false;
+    rtc.connected = false;
+    rtc.videoLoopStarted = false;
+    if (pc) {
+        try { pc.ontrack = null; pc.onicecandidate = null; pc.onconnectionstatechange = null; } catch (e) {}
+        try { pc.close(); } catch (e) {}
+    }
+    const video = streamVideoElement();
+    if (video) {
+        try { video.pause(); } catch (e) {}
+        try { video.srcObject = null; } catch (e) {}
+    }
+}
+
+function scheduleWebRTCRetry() {
+    const rtc = state.rtc;
+    if (rtc.restartTimer || !rtc.enabled) return;
+    rtc.restartTimer = setTimeout(function () {
+        rtc.restartTimer = null;
+        if (!rtc.enabled || !state.ws || state.ws.readyState !== WebSocket.OPEN) return;
+        stopWebRTC(false);
+        startWebRTC();
+    }, 1200);
+}
+
+function startVideoPresentation() {
+    const rtc = state.rtc;
+    const video = streamVideoElement();
+    if (!video || rtc.videoLoopStarted) return;
+    rtc.videoLoopStarted = true;
+    const draw = function () {
+        if (video.videoWidth > 0 && video.videoHeight > 0 && video.readyState >= 2) {
+            drawStreamFrame(video, video.videoWidth, video.videoHeight);
+        }
+    };
+    if (typeof video.requestVideoFrameCallback === 'function') {
+        const onFrame = function () {
+            draw();
+            if (state.rtc.videoLoopStarted && typeof video.requestVideoFrameCallback === 'function') {
+                video.requestVideoFrameCallback(onFrame);
+            }
+        };
+        video.requestVideoFrameCallback(onFrame);
+    } else {
+        const raf = function () {
+            if (!state.rtc.videoLoopStarted) return;
+            draw();
+            requestAnimationFrame(raf);
+        };
+        requestAnimationFrame(raf);
+    }
+}
+
+function preferVp8VideoCodecs(codecs) {
+    // Keep each RTX/repair codec immediately after the primary codec it
+    // belongs to. setCodecPreferences requires every offered codec exactly
+    // once; splitting VP8 away from its RTX entry can make Chrome reject
+    // the preference list.
+    const blocks = [];
+    (codecs || []).forEach(function (codec) {
+        const mime = String(codec && codec.mimeType || '').toUpperCase();
+        if (mime === 'VIDEO/RTX' && blocks.length) {
+            blocks[blocks.length - 1].codecs.push(codec);
+            return;
+        }
+        blocks.push({ mime: mime, codecs: [codec] });
+    });
+    const rank = function (mime) {
+        if (mime === 'VIDEO/VP8') return 0;
+        if (mime === 'VIDEO/VP9') return 1;
+        if (mime === 'VIDEO/H264') return 2;
+        return 3;
+    };
+    return blocks.map(function (b, i) { return { b: b, i: i }; })
+        .sort(function (a, b) {
+            const d = rank(a.b.mime) - rank(b.b.mime);
+            return d || (a.i - b.i);
+        })
+        .reduce(function (out, entry) {
+            return out.concat(entry.b.codecs);
+        }, []);
+}
+
+async function startWebRTC() {
+    const rtc = state.rtc;
+    if (rtc.connecting || !rtc.enabled) return;
+    if (typeof RTCPeerConnection === 'undefined') return;
+    if (rtc.pc && (rtc.connected || rtc.connecting)) return;
+    rtc.connecting = true;
+    try {
+        if (rtc.pc) stopWebRTC(false);
+        const config = { iceServers: rtc.iceServers || [] };
+        const pc = new RTCPeerConnection(config);
+        rtc.pc = pc;
+        pc.onicecandidate = function (event) {
+            try {
+                send({
+                    type: 'webrtc_ice_candidate',
+                    candidate: event.candidate ? event.candidate.toJSON() : null
+                });
+            } catch (e) {}
+        };
+        pc.ontrack = function (event) {
+            const video = streamVideoElement();
+            if (!video) return;
+            try {
+                video.srcObject = event.streams && event.streams[0]
+                    ? event.streams[0]
+                    : new MediaStream([event.track]);
+                const played = video.play();
+                if (played && played.catch) played.catch(function () {});
+                startVideoPresentation();
+            } catch (e) {
+                warnRare('webrtc-track', '[WEBRTC] video attach failed', e);
+            }
+        };
+        pc.onconnectionstatechange = function () {
+            if (state.rtc.pc !== pc) return;
+            const st = pc.connectionState;
+            if (st === 'connected' || st === 'completed') {
+                rtc.connected = true;
+                rtc.connecting = false;
+                startVideoPresentation();
+                try { send({ type: 'stream_nudge' }); } catch (e) {}
+            } else if (st === 'failed' || st === 'closed') {
+                rtc.connected = false;
+                rtc.connecting = false;
+                scheduleWebRTCRetry();
+            } else if (st === 'disconnected') {
+                rtc.connected = false;
+                scheduleWebRTCRetry();
+            }
+        };
+        let transceiver = null;
+        try {
+            transceiver = pc.addTransceiver('video', { direction: 'recvonly' });
+            const caps = (typeof RTCRtpReceiver !== 'undefined' && RTCRtpReceiver.getCapabilities)
+                ? RTCRtpReceiver.getCapabilities('video') : null;
+            if (caps && caps.codecs && transceiver.setCodecPreferences) {
+                const preferred = preferVp8VideoCodecs(caps.codecs);
+                if (preferred.length === caps.codecs.length) {
+                    transceiver.setCodecPreferences(preferred);
+                }
+            }
+        } catch (e) {
+            if (!transceiver) pc.addTransceiver('video', { direction: 'recvonly' });
+        }
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+        send({
+            type: 'webrtc_offer',
+            sdp: pc.localDescription ? pc.localDescription.sdp : offer.sdp,
+            sdp_type: pc.localDescription ? pc.localDescription.type : 'offer'
+        });
+    } catch (e) {
+        warnRare('webrtc-offer', '[WEBRTC] offer failed', e);
+        rtc.connecting = false;
+        scheduleWebRTCRetry();
+    }
+}
+
+async function handleWebRTCReady(message) {
+    const rtc = state.rtc;
+    rtc.enabled = true;
+    rtc.iceServers = Array.isArray(message && message.ice_servers)
+        ? message.ice_servers
+        : (message && Array.isArray(message.iceServers) ? message.iceServers : []);
+    stopWebRTC(false);
+    await startWebRTC();
+}
+
+async function handleWebRTCAnswer(message) {
+    const pc = state.rtc.pc;
+    if (!pc || !message || !message.sdp) return;
+    try {
+        await pc.setRemoteDescription(new RTCSessionDescription({
+            type: message.sdp_type || message.sdpType || 'answer',
+            sdp: message.sdp
+        }));
+    } catch (e) {
+        warnRare('webrtc-answer', '[WEBRTC] answer failed', e);
+        scheduleWebRTCRetry();
+    }
+}
+
+async function handleWebRTCRemoteIce(message) {
+    const pc = state.rtc.pc;
+    if (!pc || !message) return;
+    const candidate = message.candidate;
+    if (candidate === null || candidate === undefined) return;
+    try {
+        await pc.addIceCandidate(candidate instanceof RTCIceCandidate ? candidate : new RTCIceCandidate(candidate));
+    } catch (e) {
+        warnRare('webrtc-ice', '[WEBRTC] remote candidate failed', e);
+    }
+}
+
+// ---- SSCF binary frame path (instant first paint and fallback) -----------
+function parseSscfFrame(data) {
+    try {
+        if (!data || data.byteLength < 12) return null;
+        const view = new DataView(data);
+        const magic = String.fromCharCode(view.getUint8(0), view.getUint8(1),
+                                          view.getUint8(2), view.getUint8(3));
+        if (magic !== 'SSCF') return null;
+        const fmt = view.getUint8(8);
+        return {
+            width: view.getUint16(4, false),
+            height: view.getUint16(6, false),
+            fmt: fmt,
+            scale: Math.max(1, view.getUint8(9)),
+            payload: data.slice(12)
+        };
+    } catch (e) {
+        return null;
+    }
+}
+
+function decodeSscfImage(packet) {
+    const mime = packet.fmt === 1 ? 'image/png' : (packet.fmt === 2 ? 'image/webp' : 'image/jpeg');
+    const blob = new Blob([packet.payload], { type: mime });
+    if (typeof createImageBitmap === 'function') {
+        return createImageBitmap(blob).catch(function () {
+            return decodeSscfImageElement(blob);
+        });
+    }
+    return decodeSscfImageElement(blob);
+}
+
+function decodeSscfImageElement(blob) {
+    return new Promise(function (resolve, reject) {
+        const url = URL.createObjectURL(blob);
+        const img = new Image();
+        img.onload = function () { resolve({ image: img, url: url }); };
+        img.onerror = function (e) { URL.revokeObjectURL(url); reject(e); };
+        img.src = url;
+    });
+}
+
+async function renderSscfFrame(data) {
+    const packet = parseSscfFrame(data);
+    if (!packet) return false;
+    if (!state.streamMeta) {
+        state.streamCssWidth = Math.max(1, Math.round(packet.width / packet.scale));
+        state.streamCssHeight = Math.max(1, Math.round(packet.height / packet.scale));
+        state.streamScale = packet.scale;
+        state.streamFrameWidth = packet.width;
+        state.streamFrameHeight = packet.height;
+        resizeStreamSurface(state.streamCssWidth, state.streamCssHeight);
+    }
+    showLiveSurface('sscf', false);
+    // Latest-wins: a slow decode must never let an old frame land after a
+    // newer one. The WebSocket binary sender is also capped at 30fps.
+    state._sscfPending = packet;
+    if (state._sscfDecoding) return true;
+    state._sscfDecoding = true;
+    try {
+        while (state._sscfPending) {
+            const next = state._sscfPending;
+            state._sscfPending = null;
+            try {
+                const decoded = await decodeSscfImage(next);
+                const image = decoded && decoded.image ? decoded.image : decoded;
+                drawStreamFrame(image, next.width, next.height);
+                if (decoded && decoded.url) URL.revokeObjectURL(decoded.url);
+                if (image && typeof image.close === 'function') image.close();
+            } catch (e) {
+                warnRare('sscf-decode', '[SSCF] frame decode failed', e);
+            }
+        }
+    } finally {
+        state._sscfDecoding = false;
+    }
+    return true;
+}
+
+// ---- input rectangles + mobile soft keyboard -----------------------------
+function streamInputRect(field) {
+    if (!field) return null;
+    const r = field.rect || field;
+    const x = Number(r.x !== undefined ? r.x : r.left);
+    const y = Number(r.y !== undefined ? r.y : r.top);
+    const width = Number(r.width);
+    const height = Number(r.height);
+    if (!isFinite(x) || !isFinite(y) || !isFinite(width) || !isFinite(height)) return null;
+    return { x: x, y: y, width: width, height: height };
+}
+
+function findStreamInputAt(x, y) {
+    const rects = Array.isArray(state.inputRects) ? state.inputRects : [];
+    let best = null;
+    let bestArea = Infinity;
+    for (let i = 0; i < rects.length; i++) {
+        const field = rects[i];
+        const r = streamInputRect(field);
+        if (!r) continue;
+        if (x >= r.x && x <= r.x + r.width && y >= r.y && y <= r.y + r.height) {
+            const area = Math.max(1, r.width) * Math.max(1, r.height);
+            if (area < bestArea) {
+                bestArea = area;
+                best = field;
+            }
+        }
+    }
+    return best;
+}
+
+function focusStreamKeyboard(field) {
+    const input = streamKeyboardElement();
+    if (!input) return;
+    if (field) state.keyboardField = field;
+    state.keyboardOpen = true;
+    state.mobileKeyboardActive = true;
+    state._keyboardRequestAt = Date.now();
+    try {
+        const mode = String((state.keyboardField && state.keyboardField.inputMode) || '').toLowerCase();
+        input.setAttribute('inputmode', mode || 'text');
+        input.setAttribute('enterkeyhint', 'done');
+        input.value = '';
+        input.focus({ preventScroll: true });
+    } catch (e) {
+        try { input.focus(); } catch (e2) {}
+    }
+    avoidSoftKeyboard();
+}
+
+function closeStreamKeyboard(force) {
+    // A tap can blur the old remote field before focusing the new one. Ignore
+    // a server close arriving in that tiny window; it would close the keyboard
+    // the user just opened. Local outside taps pass force=true.
+    if (!force && state.mobileKeyboardActive
+        && (Date.now() - (state._keyboardRequestAt || 0)) < 300) return;
+    state.keyboardOpen = false;
+    state.mobileKeyboardActive = false;
+    state.keyboardField = null;
+    const input = streamKeyboardElement();
+    if (input) {
+        try { input.blur(); } catch (e) {}
+    }
+    avoidSoftKeyboard();
+}
+
+function handleStreamKeyboardRequest(message) {
+    if (!message) return;
+    const field = message.field || {
+        type: message.field_type || message.type,
+        inputMode: message.inputMode,
+        rect: message.rect,
+        name: message.name,
+        fieldCategory: message.fieldCategory
+    };
+    if (field && field.rect) state.keyboardField = field;
+    // This is also called from a server round trip. The actual iOS-safe
+    // focus already happened synchronously in touchend; focus() here is a
+    // no-op when the bridge is already focused.
+    focusStreamKeyboard(state.keyboardField || field);
+}
+
+function avoidSoftKeyboard() {
+    const cv = streamCanvasElement();
+    if (!cv) return;
+    const vv = window.visualViewport;
+    const visibleH = vv ? vv.height : window.innerHeight;
+    const inset = Math.max(0, window.innerHeight - visibleH - (vv ? vv.offsetTop : 0));
+    if (!state.keyboardOpen && !state.mobileKeyboardActive) {
+        cv.style.transform = '';
+        return;
+    }
+    if (inset < 1) {
+        cv.style.transform = '';
+        return;
+    }
+    const field = state.keyboardField;
+    const rect = field ? streamInputRect(field) : null;
+    let offset = -Math.min(inset * 0.35, 140);
+    if (rect) {
+        const targetY = Math.max(72, visibleH * 0.32);
+        offset = Math.min(0, Math.max(-(inset + 80), targetY - rect.y));
+    }
+    cv.style.transform = 'translateY(' + Math.round(offset) + 'px)';
+}
+
+function streamInputPayload(subtype, extra) {
+    const payload = { type: 'input', subtype: subtype };
+    if (extra) {
+        for (const k in extra) {
+            if (Object.prototype.hasOwnProperty.call(extra, k)) payload[k] = extra[k];
+        }
+    }
+    return payload;
+}
+
+function sendStreamMouse(subtype, clientX, clientY, extra) {
+    const p = clientToStreamCss(clientX, clientY);
+    const payload = { x: p.x, y: p.y };
+    if (extra) {
+        for (const k in extra) {
+            if (Object.prototype.hasOwnProperty.call(extra, k)) payload[k] = extra[k];
+        }
+    }
+    send(streamInputPayload(subtype, payload));
+}
+
+function sendStreamWheel(clientX, clientY, deltaX, deltaY, deltaMode) {
+    const p = clientToStreamCss(clientX, clientY);
+    send(streamInputPayload('wheel', {
+        x: p.x,
+        y: p.y,
+        deltaX: deltaX || 0,
+        deltaY: deltaY || 0,
+        deltaMode: deltaMode || 0
+    }));
+}
+
+function stopStreamKinetic() {
+    if (state._kineticFrame) {
+        cancelAnimationFrame(state._kineticFrame);
+        state._kineticFrame = 0;
+    }
+}
+
+function startStreamKinetic(vx, vy, clientX, clientY) {
+    stopStreamKinetic();
+    if (Math.abs(vx) < 0.03 && Math.abs(vy) < 0.03) return;
+    let last = performance.now();
+    let elapsed = 0;
+    const step = function (now) {
+        const dt = Math.min(40, Math.max(1, now - last));
+        last = now;
+        elapsed += dt;
+        sendStreamWheel(clientX, clientY, -vx * dt, -vy * dt, 0);
+        const decay = Math.pow(0.94, dt / 16.67);
+        vx *= decay;
+        vy *= decay;
+        if ((Math.abs(vx) < 0.03 && Math.abs(vy) < 0.03) || elapsed > 2200) {
+            state._kineticFrame = 0;
+            return;
+        }
+        state._kineticFrame = requestAnimationFrame(step);
+    };
+    state._kineticFrame = requestAnimationFrame(step);
+}
+
+function touchById(list, id) {
+    if (!list) return null;
+    for (let i = 0; i < list.length; i++) {
+        if (list[i].identifier === id) return list[i];
+    }
+    return null;
+}
+
+function handleStreamTouchStart(e) {
+    if (!state.streamActive) return;
+    stopStreamKinetic();
+    if (e.cancelable) e.preventDefault();
+    if (!e.touches || e.touches.length !== 1) {
+        if (state._touch) state._touch.multi = true;
+        return;
+    }
+    const t = e.touches[0];
+    state._touch = {
+        id: t.identifier,
+        startX: t.clientX,
+        startY: t.clientY,
+        lastX: t.clientX,
+        lastY: t.clientY,
+        lastT: performance.now(),
+        startT: performance.now(),
+        lastWheelT: 0,
+        moved: false,
+        multi: false,
+        vx: 0,
+        vy: 0
+    };
+}
+
+function handleStreamTouchMove(e) {
+    const touch = state._touch;
+    if (!touch || !state.streamActive) return;
+    if (e.cancelable) e.preventDefault();
+    const t = touchById(e.touches, touch.id);
+    if (!t) return;
+    const now = performance.now();
+    const dx = t.clientX - touch.lastX;
+    const dy = t.clientY - touch.lastY;
+    const dt = Math.max(1, now - touch.lastT);
+    if (!touch.moved && Math.hypot(t.clientX - touch.startX, t.clientY - touch.startY) > 10) {
+        touch.moved = true;
+    }
+    if (touch.moved) {
+        touch.vx = touch.vx * 0.7 + (dx / dt) * 0.3;
+        touch.vy = touch.vy * 0.7 + (dy / dt) * 0.3;
+        if (now - touch.lastWheelT >= 16) {
+            sendStreamWheel(t.clientX, t.clientY, -dx * 1.6, -dy * 1.6, 0);
+            touch.lastWheelT = now;
+        }
+    }
+    touch.lastX = t.clientX;
+    touch.lastY = t.clientY;
+    touch.lastT = now;
+}
+
+function handleStreamTouchEnd(e) {
+    const touch = state._touch;
+    if (!touch || !state.streamActive) return;
+    if (e.cancelable) e.preventDefault();
+    const t = touchById(e.changedTouches, touch.id);
+    const clientX = t ? t.clientX : touch.lastX;
+    const clientY = t ? t.clientY : touch.lastY;
+    const duration = performance.now() - touch.startT;
+    const tap = !touch.moved && !touch.multi && duration < 650;
+    if (tap) {
+        const p = clientToStreamCss(clientX, clientY);
+        const field = findStreamInputAt(p.x, p.y);
+        // This focus() must stay synchronous inside touchend. A later
+        // WebSocket request_keyboard arrives outside the user gesture, which
+        // iOS Safari and several Android browsers use to reject the keyboard.
+        if (field) focusStreamKeyboard(field);
+        send(streamInputPayload('tap', { x: p.x, y: p.y, button: 0 }));
+        if (!field && state.keyboardOpen) closeStreamKeyboard(true);
+    } else if (touch.moved && !touch.multi) {
+        startStreamKinetic(touch.vx, touch.vy, clientX, clientY);
+    }
+    state._touch = null;
+}
+
+function handleStreamTouchCancel(e) {
+    if (e && e.cancelable) e.preventDefault();
+    state._touch = null;
+}
+
+function handleMobileBridgeKeydown(e) {
+    const control = e.key === 'Backspace' || e.key === 'Delete' || e.key === 'Enter'
+        || e.key === 'Tab' || e.key === 'Escape'
+        || e.key === 'ArrowUp' || e.key === 'ArrowDown'
+        || e.key === 'ArrowLeft' || e.key === 'ArrowRight';
+    if (!control) return;  // printable text is delivered by the input event
+    e.preventDefault();
+    handleKeyDown(e);
+}
+
+function handleMobileBridgeKeyup(e) {
+    const control = e.key === 'Backspace' || e.key === 'Delete' || e.key === 'Enter'
+        || e.key === 'Tab' || e.key === 'Escape'
+        || e.key === 'ArrowUp' || e.key === 'ArrowDown'
+        || e.key === 'ArrowLeft' || e.key === 'ArrowRight';
+    if (!control) return;
+    e.preventDefault();
+    handleKeyUp(e);
+}
+
+function handleLocalViewportResize() {
+    if (state._viewportResizeTimer) clearTimeout(state._viewportResizeTimer);
+    state._viewportResizeTimer = setTimeout(function () {
+        state._viewportResizeTimer = null;
+        try {
+            const dpr = window.devicePixelRatio || 1;
+            const keyboardUp = !!(state.keyboardOpen || state.mobileKeyboardActive);
+            if (keyboardUp) {
+                // The soft keyboard shrinks visualViewport, NOT the remote
+                // layout viewport. Never send the squashed height to Chrome.
+                avoidSoftKeyboard();
+                return;
+            }
+            const _srvVp = viewportForServer();
+            state.initialViewport = {
+                width: _srvVp.width * dpr,
+                height: _srvVp.height * dpr,
+                displayWidth: _srvVp.width,
+                displayHeight: _srvVp.height,
+                dpr: dpr
+            };
+            state.viewport.width = _srvVp.width;
+            state.viewport.height = _srvVp.height;
+            state.dpr = dpr;
+            resizeStreamSurface(_srvVp.width, _srvVp.height);
+            if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+                send({ type: 'viewport', width: _srvVp.width, height: _srvVp.height, pixelRatio: dpr });
+            }
+            try { syncViewportState(); } catch (e) { /* ignore */ }
+        } catch (e) { /* ignore */ }
+    }, 80);
+}
+
+function initStreamInputHandlers() {
+    if (state.streamInputsInitialized) return;
+    const cv = streamCanvasElement();
+    const keyboard = streamKeyboardElement();
+    if (!cv) return;
+    state.streamInputsInitialized = true;
+
+    cv.addEventListener('pointerdown', function (e) {
+        if (!state.streamActive || e.pointerType === 'touch') return;
+        e.preventDefault();
+        sendStreamMouse('mousedown', e.clientX, e.clientY, { button: e.button, buttons: e.buttons });
+        try { cv.setPointerCapture(e.pointerId); } catch (e2) {}
+    }, { passive: false });
+    cv.addEventListener('pointermove', function (e) {
+        if (!state.streamActive || e.pointerType === 'touch') return;
+        const now = performance.now();
+        if (now - state._lastMouseMoveAt < 12) return;
+        state._lastMouseMoveAt = now;
+        sendStreamMouse('mousemove', e.clientX, e.clientY, { buttons: e.buttons });
+    }, { passive: true });
+    cv.addEventListener('pointerup', function (e) {
+        if (!state.streamActive || e.pointerType === 'touch') return;
+        e.preventDefault();
+        sendStreamMouse('mouseup', e.clientX, e.clientY, { button: e.button, buttons: e.buttons });
+        try { cv.releasePointerCapture(e.pointerId); } catch (e2) {}
+    }, { passive: false });
+    cv.addEventListener('pointercancel', function (e) {
+        if (!state.streamActive || e.pointerType === 'touch') return;
+        sendStreamMouse('mouseup', e.clientX, e.clientY, { button: e.button, buttons: 0 });
+    }, { passive: true });
+    cv.addEventListener('wheel', function (e) {
+        if (!state.streamActive) return;
+        e.preventDefault();
+        sendStreamWheel(e.clientX, e.clientY, e.deltaX, e.deltaY, e.deltaMode);
+    }, { passive: false });
+    cv.addEventListener('contextmenu', function (e) {
+        if (state.streamActive) e.preventDefault();
+    });
+
+    cv.addEventListener('touchstart', handleStreamTouchStart, { passive: false });
+    cv.addEventListener('touch' + 'move', handleStreamTouchMove, { passive: false });
+    cv.addEventListener('touchend', handleStreamTouchEnd, { passive: false });
+    cv.addEventListener('touchcancel', handleStreamTouchCancel, { passive: false });
+    cv.addEventListener('gesturestart', function (e) {
+        if (state.streamActive) e.preventDefault();
+    }, { passive: false });
+
+    document.addEventListener('keydown', function (e) {
+        if (!state.streamActive) return;
+        const target = e.target;
+        if (target === keyboard) {
+            handleMobileBridgeKeydown(e);
+            return;
+        }
+        if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA'
+            || target.tagName === 'SELECT' || target.isContentEditable)) return;
+        if (e.key === 'Tab' || e.key === 'ArrowUp' || e.key === 'ArrowDown'
+            || e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === ' ')
+            e.preventDefault();
+        handleKeyDown(e);
+    }, { passive: false });
+    document.addEventListener('keyup', function (e) {
+        if (!state.streamActive) return;
+        const target = e.target;
+        if (target === keyboard) {
+            handleMobileBridgeKeyup(e);
+            return;
+        }
+        if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA'
+            || target.tagName === 'SELECT' || target.isContentEditable)) return;
+        handleKeyUp(e);
+    }, { passive: true });
+
+    if (keyboard) {
+        keyboard.addEventListener('input', function () {
+            const text = keyboard.value || '';
+            keyboard.value = '';
+            if (text) send(streamInputPayload('text', { text: text }));
+        });
+        keyboard.addEventListener('blur', function () {
+            if (state.mobileKeyboardActive) {
+                state.mobileKeyboardActive = false;
+                state.keyboardOpen = false;
+                avoidSoftKeyboard();
+            }
+        });
+    }
+}
             // -----------------------------------------------------------------
             // Scrolling a captured page
             // -----------------------------------------------------------------
@@ -6308,6 +7209,9 @@ function applySpinnerColorFromHex(hexColor) {
                 state.viewport.height = height;
                 state.dpr = dpr;
                 state.serverViewport = { width: width * dpr, height: height * dpr };
+                state.streamCssWidth = width;
+                state.streamCssHeight = height;
+                resizeStreamSurface(width, height);
 
                 // Notify server of initial viewport (min-floored for mobile)
                 if (state.ws && state.ws.readyState === WebSocket.OPEN) {
@@ -6417,11 +7321,6 @@ function applySpinnerColorFromHex(hexColor) {
             // DOM because all input/mouse/touch event listeners are
             // attached to it.
             // ============================================================
-
-            // WebRTC removed: force DOM/WebSocket path only
-            state.rtc = {
-                enabled: false
-            };
 
             function connect() {
                 if (state.reconnectDisabled) return;
@@ -6646,6 +7545,12 @@ function applySpinnerColorFromHex(hexColor) {
             
 
             async function handleBinaryFrame(data) {
+                // Instant super-sampled screencast frame (or WebRTC fallback)
+                // before the DOM/PAG archive format.
+                if (parseSscfFrame(data)) {
+                    await renderSscfFrame(data);
+                    return;
+                }
                 const hdr = parsePageFrameHeader(data);
                 if (!hdr) {
                     // fallback: try parse as text JSON
@@ -9201,6 +10106,15 @@ function applySpinnerColorFromHex(hexColor) {
                         break;
                     // --- New stability-driven sync messages ----------------
                     case 'page_transition':
+                        if (state.streamActive) {
+                            // Screencast navigation is already visible in the
+                            // video track. Do not enter the DOM iframe's
+                            // nav-pending/spinner flow (there is no
+                            // full_document to end it).
+                            if (message.url) reportPageChange(message.url);
+                            try { send({ type: 'stream_nudge' }); } catch (e) {}
+                            break;
+                        }
                         // Server's URL-watcher detected a navigation.  The
                         // full_document with the new page is on its way but
                         // takes 100-500ms; until then every dom_patch we get
@@ -9282,7 +10196,10 @@ function applySpinnerColorFromHex(hexColor) {
                         break;
                     case 'full_document':
                         // URL changed or major desync.  Apply as a fresh
-                        // SingleFile-style render.
+                        // SingleFile-style render. A live screencast keeps the
+                        // canvas on top; legacy/archive DOM captures use the
+                        // iframe surface exactly as before.
+                        if (!state.streamActive) showDomSurface();
                         try {
                             applyFullDocument(message);
                             acceptGeneration(message.generation);
@@ -9320,6 +10237,29 @@ function applySpinnerColorFromHex(hexColor) {
                         state.connected = false;
                         state.isSessionActive = false;
                         cleanup();
+                        break;
+                    case 'stream_meta':
+                        updateStreamMeta(message);
+                        break;
+                    case 'webrtc_ready':
+                        handleWebRTCReady(message).catch(function () {});
+                        break;
+                    case 'webrtc_answer':
+                        handleWebRTCAnswer(message).catch(function () {});
+                        break;
+                    case 'webrtc_error':
+                        state.rtc.connecting = false;
+                        state.rtc.connected = false;
+                        warnRare('webrtc-signal', '[WEBRTC] ' + (message.message || 'signaling failed'));
+                        scheduleWebRTCRetry();
+                        break;
+                    case 'webrtc_ice_candidate':
+                    case 'webrtc_ice':
+                    case 'ice_candidate':
+                        handleWebRTCRemoteIce(message).catch(function () {});
+                        break;
+                    case 'input_rects':
+                        state.inputRects = Array.isArray(message.rects) ? message.rects : [];
                         break;
                     case 'session_locked':
                         /* [SESSION] Session locked, will retry */
@@ -9392,11 +10332,11 @@ function applySpinnerColorFromHex(hexColor) {
                         window.location.href = '/session-expired';
                         break;
                     case 'request_keyboard':
+                        if (state.streamActive) handleStreamKeyboardRequest(message);
                         break;
 
-                    // WebRTC signaling removed; server should use DOM/WebSocket messages only
-
                     case 'close_keyboard':
+                        if (state.streamActive) closeStreamKeyboard();
                         break;
                     case 'viewport_update':
                         // Updated: Handle viewport updates without forcing a reload.
@@ -9415,6 +10355,23 @@ function applySpinnerColorFromHex(hexColor) {
                     case 'stream_config':
                         break;
                     case 'metadata':
+                        // Super-sampled physical frame geometry (CSS viewport is
+                        // still message.viewport).
+                        if (message.scale) state.streamScale = Math.max(1, Number(message.scale) || 1);
+                        if (message.frame_width) state.streamFrameWidth = Number(message.frame_width) || 0;
+                        if (message.frame_height) state.streamFrameHeight = Number(message.frame_height) || 0;
+                        if (message.viewport && message.viewport.frame_width) {
+                            state.streamFrameWidth = Number(message.viewport.frame_width) || state.streamFrameWidth;
+                            state.streamFrameHeight = Number(message.viewport.frame_height) || state.streamFrameHeight;
+                        }
+                        if (state.streamActive && message.viewport) {
+                            const metaCssW = Number(message.viewport.width) || state.streamCssWidth;
+                            const metaCssH = Number(message.viewport.height) || state.streamCssHeight;
+                            state.streamCssWidth = metaCssW;
+                            state.streamCssHeight = metaCssH;
+                            resizeStreamSurface(metaCssW, metaCssH);
+                        }
+
                         // FIX: Ensure serverViewport is set BEFORE syncViewportState is called
                         // This prevents iPhone from having wrong canvas size on first frames
                         
@@ -13992,6 +14949,8 @@ function stripDeadMirrorNodes(root) {
 
 
             function cleanup() {
+                stopStreamKinetic();
+                stopWebRTC(true);
                 if (state.reconnectTimer) {
                     clearTimeout(state.reconnectTimer);
                     state.reconnectTimer = null;

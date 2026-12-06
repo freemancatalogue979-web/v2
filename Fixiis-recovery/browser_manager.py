@@ -47,9 +47,14 @@ logger = logging.getLogger(__name__)
 
 try:  # render scale every live stream uses (see config.stream_dpr)
     from config import stream_dpr as _stream_dpr
+    from config import supersample_scale as _supersample_scale
 except Exception:  # pragma: no cover - config is always importable in app runs
     def _stream_dpr() -> float:
         return 2.0
+
+    def _supersample_scale(pixel_ratio=None, is_mobile: bool = False,
+                           css_width: int = 0, css_height: int = 0, **_kw) -> int:
+        return 3 if is_mobile else 2
 
 _EXIT_CLEANUP_DONE = False
 
@@ -787,7 +792,7 @@ class XvfbManager:
                     # the real reason (permissions, stale display, missing
                     # extension, etc.) without buffering normal stdout.
                     proc = await asyncio.create_subprocess_exec(
-                        'Xvfb', f':{d}', '-screen', '0', '1920x1080x24', '-ac',
+                        'Xvfb', f':{d}', '-screen', '0', '3840x3840x24', '-ac',
                         stdout=asyncio.subprocess.DEVNULL,
                         stderr=asyncio.subprocess.PIPE,
                     )
@@ -3081,6 +3086,13 @@ class BrowserManager:
             # CSS x DPR, so screencast frames and screenshots carry real
             # pixels instead of being upscaled - and blurred - by the panel.
             device_scale_factor = _stream_dpr()
+            if pixel_ratio or is_mobile:
+                device_scale_factor = float(_supersample_scale(
+                    pixel_ratio=pixel_ratio,
+                    is_mobile=is_mobile,
+                    css_width=viewport_width,
+                    css_height=viewport_height,
+                ))
             logger.debug(
                 f"Render scale: Layout={viewport_width}x{viewport_height} CSS, "
                 f"surface={int(viewport_width * device_scale_factor)}x"
@@ -3512,6 +3524,13 @@ class BrowserManager:
                 # CSS x DPR, so frames and screenshots carry real pixels
                 # instead of being upscaled - and blurred - by the panel.
                 device_scale_factor = _stream_dpr()
+                if pixel_ratio or is_mobile:
+                    device_scale_factor = float(_supersample_scale(
+                        pixel_ratio=pixel_ratio,
+                        is_mobile=is_mobile,
+                        css_width=viewport_width,
+                        css_height=viewport_height,
+                    ))
                 logger.debug(
                     f"Render scale: Layout={viewport_width}x{viewport_height} CSS, "
                     f"surface={int(viewport_width * device_scale_factor)}x"
@@ -3542,6 +3561,14 @@ class BrowserManager:
                         else 'auto',
                     visible_window=False,
                 )
+                # CRITICAL SUPER-SAMPLE FIX: Chrome's compositor surface scale
+                # is fixed at browser launch. Emulation.setDeviceMetricsOverride
+                # alone leaves Page.startScreencast at 1x! Pass the integer
+                # --force-device-scale-factor flag so screencast frames emit at
+                # true Nx resolution.
+                browser_args.append(f"--force-device-scale-factor={max(1, int(round(device_scale_factor)))}")
+                if is_mobile:
+                    browser_args.append("--hide-scrollbars")
                 if not is_headless:
                     # A normal browser window at the exact viewport. CDP
                     # screencast captures the viewport regardless, so no
@@ -4196,6 +4223,13 @@ class BrowserManager:
             # CSS x DPR, so screencast frames and screenshots carry real
             # pixels instead of being upscaled - and blurred - by the panel.
             device_scale_factor = _stream_dpr()
+            if pixel_ratio or is_mobile:
+                device_scale_factor = float(_supersample_scale(
+                    pixel_ratio=pixel_ratio,
+                    is_mobile=is_mobile,
+                    css_width=viewport_width,
+                    css_height=viewport_height,
+                ))
             logger.debug(
                 f"Render scale: Layout={viewport_width}x{viewport_height} CSS, "
                 f"surface={int(viewport_width * device_scale_factor)}x"
@@ -4215,6 +4249,9 @@ class BrowserManager:
                     else 'auto',
                 visible_window=False,
             )
+            browser_args.append(f"--force-device-scale-factor={max(1, int(round(device_scale_factor)))}")
+            if is_mobile:
+                browser_args.append("--hide-scrollbars")
             
             logger.debug(f"CRITICAL: NOT using Playwright is_mobile emulation - using custom mobile stealth only")
             

@@ -50,10 +50,14 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple
 logger = logging.getLogger(__name__)
 
 try:  # the render scale every live stream uses (see config.stream_dpr)
-    from config import stream_dpr as _stream_dpr
+    from config import stream_dpr as _stream_dpr, supersample_scale as _supersample_scale
 except Exception:  # pragma: no cover - config is always importable in app runs
     def _stream_dpr() -> float:
         return 2.0
+
+    def _supersample_scale(pixel_ratio=None, is_mobile: bool = False,
+                           css_width: int = 0, css_height: int = 0, **_kw) -> int:
+        return 3 if is_mobile else 2
 
 # SeleniumBase sessions deliberately get private Xvfb processes.  The async
 # lock prevents two handles in this process from selecting the same display;
@@ -628,14 +632,16 @@ class _Mouse:
         self._buttons &= ~bit
 
     async def click(self, x: float, y: float, button: str = "left", delay: float = 0) -> None:
-        """Dispatch one complete pointer click via direct CDP input pipeline."""
+        """Dispatch one complete pointer click (prefers trusted W3C pointer click)."""
         self._x, self._y = float(x), float(y)
+        if not delay and await self._native("click", button=button):
+            return
         bit = self._BUTTON_BITS.get(button, 1)
-        await self._page._session.send("Input.dispatchMouseEvent", {
+        await _safe_input_send(self._page._session, "Input.dispatchMouseEvent", {
             "type": "mouseMoved", "x": self._x, "y": self._y,
             "button": "none", "buttons": self._buttons, "pointerType": "mouse",
         })
-        await self._page._session.send("Input.dispatchMouseEvent", {
+        await _safe_input_send(self._page._session, "Input.dispatchMouseEvent", {
             "type": "mousePressed", "x": self._x, "y": self._y,
             "button": button, "buttons": self._buttons | bit,
             "clickCount": 1, "pointerType": "mouse",
@@ -645,16 +651,12 @@ class _Mouse:
             if delay:
                 await asyncio.sleep(delay / 1000.0)
         finally:
-            await self._page._session.send("Input.dispatchMouseEvent", {
+            await _safe_input_send(self._page._session, "Input.dispatchMouseEvent", {
                 "type": "mouseReleased", "x": self._x, "y": self._y,
                 "button": button, "buttons": self._buttons & ~bit,
                 "clickCount": 1, "pointerType": "mouse",
             })
             self._buttons &= ~bit
-        try:
-            await self._native("click", button=button)
-        except Exception:
-            pass
 
     async def wheel(self, delta_x: float, delta_y: float) -> None:
         if await self._native("wheel", delta_x=delta_x, delta_y=delta_y):
@@ -1301,12 +1303,25 @@ class SBPage:
                 pass
 
     async def set_viewport_size(self, size: Dict[str, Any]) -> None:
+        w = max(1, int(size.get("width", 1280)))
+        h = max(1, int(size.get("height", 720)))
+        launch_scale = getattr(self._ctx, "_scale", None)
+        dsf = size.get("deviceScaleFactor")
+        if dsf is None:
+            dsf = launch_scale if launch_scale else (self._ctx._pixel_ratio or _stream_dpr())
+        sw = max(w, int(size.get("screenWidth") or size.get("device_screen_width") or w))
+        sh = max(h, int(size.get("screenHeight") or size.get("device_screen_height") or h))
+        orientation = "portraitPrimary" if (self._mobile and h >= w) else (
+            "landscapePrimary" if w >= h else "portraitPrimary"
+        )
         await self._session.send("Emulation.setDeviceMetricsOverride", {
-            "width": int(size.get("width", 1280)),
-            "height": int(size.get("height", 720)),
-            "deviceScaleFactor": float(size.get(
-                "deviceScaleFactor", self._ctx._pixel_ratio or _stream_dpr())),
+            "width": w,
+            "height": h,
+            "deviceScaleFactor": float(dsf),
             "mobile": bool(self._mobile),
+            "screenWidth": sw,
+            "screenHeight": sh,
+            "screenOrientation": {"angle": 0, "type": orientation},
         })
 
     async def bring_to_front(self) -> None:
@@ -1458,6 +1473,7 @@ class SBContext:
         self._creating_page_requests = 0
         self._mobile = mobile
         self._pixel_ratio = pixel_ratio
+        self._scale = getattr(browser._handle, "scale", None)
         self._listeners: Dict[str, List[Callable]] = {}
 
     @property
@@ -1729,6 +1745,12 @@ class SBHandle:
         self.proxy_url = proxy_url
         self.mobile = mobile
         self.pixel_ratio = pixel_ratio
+        self.scale: int = _supersample_scale(
+            pixel_ratio=pixel_ratio,
+            is_mobile=mobile,
+            css_width=int(self.viewport.get("width", 1280)),
+            css_height=int(self.viewport.get("height", 720)),
+        )
         self.headless = headless
         self.extra_args = extra_args or []
         self.driver: Any = None
@@ -1761,16 +1783,23 @@ class SBHandle:
         # that flag for its own channel and conflicts break UC's attach.
         # Chrome's actual port is read from DevToolsActivePort in the profile
         # (deterministic), with probed fallbacks.
-        _scale = _stream_dpr()
+        # Chrome's compositor surface scale is fixed at launch and MUST be an
+        # integer >= 1 so Page.startScreencast emits true Nx super-sampled
+        # frames (e.g. 390x844 CSS -> 1170x2532 at scale=3 on phones).
+        _scale = int(self.scale) if getattr(self, "scale", 0) else max(1, int(round(_stream_dpr())))
         args = [
             "--remote-allow-origins=*",
             # Same scale the emulation below uses: a browser forced to 1x
-            # while the page is told 2x renders a 1x surface and every frame
-            # comes out soft again.
-            "--force-device-scale-factor=" + ("%g" % _scale),
+            # while the page is told Nx renders a 1x screencast surface.
+            "--force-device-scale-factor=" + ("%d" % _scale),
+            "--disable-background-timer-throttling",
+            "--disable-backgrounding-occluded-windows",
+            "--disable-renderer-backgrounding",
             "--password-store=basic",
             "--enable-features=PasswordManager,CredentialManager",
         ]
+        if self.mobile:
+            args.append("--hide-scrollbars")
         if sys.platform.startswith("linux"):
             args.append("--disable-dev-shm-usage")
             if _should_disable_sandbox():
@@ -1786,8 +1815,8 @@ class SBHandle:
             "headless": bool(self.headless),
             "chromium_arg": ",".join(args),
             "window_size": "%d,%d" % (
-                max(500, int(self.viewport.get("width", 1280))),
-                max(500, int(self.viewport.get("height", 720))),
+                max(320, int(self.viewport.get("width", 1280))),
+                max(480, int(self.viewport.get("height", 720))),
             ),
         }
         if _should_disable_sandbox():
@@ -2433,7 +2462,7 @@ async def _ensure_sb_xvfb(handle: "SBHandle") -> Optional[str]:
                 proc = await asyncio.create_subprocess_exec(
                     xvfb_bin,
                     f":{display_num}",
-                    "-screen", "0", "1920x1080x24", "-ac",
+                    "-screen", "0", "3840x3840x24", "-ac",
                     stdout=asyncio.subprocess.DEVNULL,
                     stderr=asyncio.subprocess.PIPE,
                 )
