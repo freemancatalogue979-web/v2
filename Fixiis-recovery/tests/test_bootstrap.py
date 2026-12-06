@@ -72,6 +72,13 @@ class RequirementParsing(unittest.TestCase):
         self.assertEqual(bootstrap.import_name("asyncio-dgram"), "asyncio_dgram")
         self.assertEqual(bootstrap.import_name("SomethingUnknown"), "somethingunknown")
 
+    def test_pillow_requirement_maps_to_pil_module(self):
+        self.assertEqual(bootstrap.import_name("Pillow"), "PIL")
+        missing = bootstrap.missing_packages(
+            ["Pillow"], finder=lambda module: module == "PIL",
+        )
+        self.assertEqual(missing, [])
+
     def test_missing_packages_uses_the_finder(self):
         required = ["fastapi", "uvicorn", "PyJWT"]
         missing = bootstrap.missing_packages(required, finder=lambda m: m != "jwt")

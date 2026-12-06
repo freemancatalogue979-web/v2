@@ -100,6 +100,7 @@ IMPORTS: Dict[str, str] = {
     "psutil": "psutil",
     "aiortc": "aiortc",
     "opencv-python-headless": "cv2",
+    "pillow": "PIL",
     "numpy": "numpy",
     "asyncio-dgram": "asyncio_dgram",
     "brotli": "brotli",

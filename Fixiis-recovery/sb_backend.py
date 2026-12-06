@@ -1805,9 +1805,17 @@ class SBHandle:
         self._current_native_target_id: Optional[str] = None
         self._native_target_validated_at: float = 0.0
         self._native_target_retry_after: Dict[str, float] = {}
+        # Target ids are never reused by Chrome.  Once Target.targetDestroyed
+        # arrives, native W3C input for that id is dead for the life of this
+        # browser; do not rediscover that fact once per pointer sample.
+        self._dead_native_targets: set = set()
 
     def invalidate_target(self, target_id: Optional[str]) -> None:
-        """Forget a CDP target after Chrome reports that it was destroyed."""
+        """Forget cached native-window state for a CDP target.
+
+        This is also used for transient events such as a renderer crash, so it
+        deliberately does *not* mark the target permanently dead.
+        """
         if not target_id:
             return
         handles = getattr(self, "_target_window_handles", None)
@@ -1819,6 +1827,25 @@ class SBHandle:
         if getattr(self, "_current_native_target_id", None) == target_id:
             self._current_native_target_id = None
             self._native_target_validated_at = 0.0
+
+    def retire_target(self, target_id: Optional[str]) -> None:
+        """Permanently reject native input for a destroyed target.
+
+        A Windows session can keep a closed SBPage in its page map when a
+        target disappears between lifecycle events.  Cached retry deadlines
+        made that mistake recur every second; a tombstone makes each later
+        W3C attempt an O(1) no-op while leaving the CDP fallback available.
+        """
+        if not target_id:
+            return
+        self.invalidate_target(target_id)
+        dead = getattr(self, "_dead_native_targets", None)
+        if dead is None:
+            dead = self._dead_native_targets = set()
+        dead.add(target_id)
+        retry_after = getattr(self, "_native_target_retry_after", None)
+        if retry_after is not None:
+            retry_after[target_id] = float("inf")
 
     # ---- sync side (runs inside the executor thread) ----
 
@@ -1975,6 +2002,11 @@ class SBHandle:
         if drv is None:
             return False
         now = time.monotonic()
+        dead = getattr(self, "_dead_native_targets", None)
+        if dead is None:
+            dead = self._dead_native_targets = set()
+        if target_id in dead:
+            return False
         if not hasattr(self, "_target_window_handles"):
             self._target_window_handles = {}
         retry_map = getattr(self, "_native_target_retry_after", None)
@@ -2049,11 +2081,16 @@ class SBHandle:
             # ``no such window: target window already closed`` is permanent
             # for this target id.  Do not pay (and log) the same failed
             # ChromeDriver switch for every pointer sample.
-            self._native_target_retry_after[target_id] = now + 1.0
+            message = str(exc).lower()
+            if ("target window already closed" in message
+                    or "web view not found" in message):
+                self.retire_target(target_id)
+            else:
+                self._native_target_retry_after[target_id] = now + 5.0
             throttled(
                 logger, "sb-w3c-switch-" + str(target_id),
                 "[SB][W3C-INPUT] switch to target %s failed: %s", target_id, exc,
-                every=5.0,
+                every=30.0,
             )
             return False
 
@@ -2694,7 +2731,7 @@ async def _launch_stack(profile_dir: Optional[str], viewport: Dict[str, Any],
     def _target_destroyed(params: dict) -> None:
         tid = (params or {}).get("targetId")
         try:
-            handle.invalidate_target(tid)
+            handle.retire_target(tid)
         except Exception:
             pass
         for page in list(ctx.pages):

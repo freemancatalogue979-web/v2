@@ -99,6 +99,12 @@ ok(handle._switch_to_target_sync("T1") is False, "closed target backs off")
 ok(drv.handle_reads == reads_after_failure, "backoff does not re-query ChromeDriver")
 ok(len(drv.switch_calls) == switches_after_failure, "backoff does not retry the bad switch")
 ok(handle._native_target_retry_after["T1"] > 0, "dead target has a retry deadline")
+ok("T1" in handle._dead_native_targets,
+   "closed target is tombstoned instead of retried forever")
+reads_after_failure = drv.handle_reads
+ok(handle._switch_to_target_sync("T1") is False, "tombstoned target is rejected")
+ok(drv.handle_reads == reads_after_failure,
+   "tombstoned target never asks ChromeDriver for handles again")
 
 # ---------------------------------------------------------------------------
 # 1b. SB new_page owns its target until attach finishes (no duplicate SBPage)
@@ -224,6 +230,24 @@ session2.dom_capture = None
 ok(asyncio.run(session2._safe_switch_to_tab("dying")) is False,
    "a page that dies during bring_to_front is never promoted")
 ok(session2.active_page_id is None, "dead-during-switch page stays inactive")
+
+# The initial page must be watched too.  This was the leak behind repeated
+# W3C "target already closed" warnings: only popup pages were subscribed.
+session3 = NeoStreamingSession.__new__(NeoStreamingSession)
+initial_page = _Page("TARGET-INITIAL")
+session3.pages = {"initial": initial_page}
+session3.active_page_id = "initial"
+session3.page = initial_page
+session3._page_close_watched = set()
+session3._watch_page_close("initial", initial_page)
+session3._watch_page_close("initial", initial_page)
+ok(len(initial_page._listeners.get("close", [])) == 1,
+   "initial page close listener is installed exactly once")
+initial_page._closed = True
+initial_page._listeners["close"][0](initial_page)
+ok(session3.pages == {}, "initial page close removes the dead target")
+ok(session3.active_page_id is None, "initial page close clears active id")
+ok(session3.get_active_page() is None, "initial page close leaves no input target")
 
 # ---------------------------------------------------------------------------
 # 3. Hover input is direct CDP; drags retain the trusted W3C path

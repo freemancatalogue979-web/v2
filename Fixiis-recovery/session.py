@@ -735,11 +735,15 @@ class NeoStreamingSession:
                 except Exception as e:
                     logger.warning(f"[STARTUP] Viewport resize failed: {e}")
 
-            # Initialize pages dict with the first page
+            # Initialize pages dict with the first page.  The startup page
+            # needs the same close wiring as popup pages: when it is replaced
+            # or closed by Chrome, leaving it in ``pages`` makes input keep
+            # targeting a dead renderer.
             page_id = self._generate_page_id(self.page)
             self.pages[page_id] = self.page
             self.active_page_id = page_id
-            
+            self._watch_page_close(page_id, self.page)
+
             # Set up popup/tab event listeners
             self._setup_page_listeners()
             
@@ -1687,7 +1691,7 @@ class NeoStreamingSession:
             self.pages[page_id] = page
 
             # Set up close listener for this specific page
-            page.on("close", lambda p: self._handle_page_close(page_id))
+            self._watch_page_close(page_id, page)
 
             # Set up keyboard detection for the new page
             await self._setup_page_keyboard_detection(page)
@@ -1713,6 +1717,30 @@ class NeoStreamingSession:
         except Exception as e:
             log_error(f"[TABS] Error handling new page: {e}")
     
+    def _watch_page_close(self, page_id: str, page: Any) -> None:
+        """Subscribe once to a page's close event.
+
+        SB emits ``close`` from both explicit ``page.close()`` and Chrome's
+        ``Target.targetDestroyed`` lifecycle event.  Playwright pages are
+        similarly event-driven.  Wiring this for the *initial* page as well as
+        popups is essential: otherwise its destroyed target id remains the
+        active input target and every pointer sample pays a doomed
+        ChromeDriver target-switch round-trip.
+        """
+        watched = getattr(self, "_page_close_watched", None)
+        if watched is None:
+            watched = self._page_close_watched = set()
+        if page_id in watched:
+            return
+        on = getattr(page, "on", None)
+        if not callable(on):
+            return
+        try:
+            on("close", lambda *_args, _pid=page_id: self._handle_page_close(_pid))
+            watched.add(page_id)
+        except Exception as exc:
+            log_error(f"[TABS] Could not watch page {page_id} close event: {exc}")
+
     def _handle_page_close(self, page_id: str):
         """Handle page/tap close event"""
         try:
@@ -1743,11 +1771,14 @@ class NeoStreamingSession:
         A closed page used to be returned forever when it remained in the
         ``pages`` dict (or was the first entry), so every input event kept
         targeting a dead renderer.  Liveness is part of the lookup contract.
+        ``self.page`` is kept pointing at the same live page because several
+        legacy input/telemetry paths still read it directly.
         """
         active_id = self.active_page_id
         if active_id and active_id in self.pages:
             page = self.pages[active_id]
             if self._page_is_live(page):
+                self.page = page
                 return page
             # Drop the dead object so later lookups cannot resurrect it.
             self.pages.pop(active_id, None)
@@ -1756,12 +1787,14 @@ class NeoStreamingSession:
             if self._page_is_live(page):
                 if self.active_page_id != page_id:
                     self.active_page_id = page_id
+                self.page = page
                 return page
+        self.page = None
         return None
 
     def _sync_dom_capture(self):
         """Keep the shared DOM capture helper bound to the active page and websocket."""
-        page = self.get_active_page() or self.page
+        page = self.get_active_page()
         if self.dom_capture is None:
             self.dom_capture = DOMCaptureSession(page=page, websocket=self.websocket, client_id=self.session_id)
         else:
@@ -1777,7 +1810,7 @@ class NeoStreamingSession:
         reserved for explicitly attached DOM/LPV documents), but it still
         needs the page-side focus/input-rect bindings after tab changes.
         """
-        target = page or self.get_active_page() or self.page
+        target = page or self.get_active_page()
         if target is None:
             return False
         try:
@@ -2486,12 +2519,13 @@ class NeoStreamingSession:
     
     async def handle_input(self, input_data: Dict):
         """Handle remote-browser input using the client CSS pixel coordinates directly."""
-        if not self.is_active or not self.page:
+        active_page = self.get_active_page() if self.is_active else None
+        if not self.is_active or active_page is None:
             # Per-event path: one line per window, not one per mouse move.
             throttled(
                 logger, "input-drop-inactive-" + str(self.session_id),
                 "[INPUT][drop] session=%s active=%s page=%s",
-                self.session_id, self.is_active, bool(self.page),
+                self.session_id, self.is_active, active_page is not None,
             )
             return
 

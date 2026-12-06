@@ -2813,9 +2813,13 @@ class BrowserManager:
             f"({resolved['reason']})"
         )
         
-        # CRITICAL: Check Playwright installation on Windows
+        # CRITICAL: Check Playwright installation on Windows.  When the
+        # SeleniumBase backend owns the browser, this check is actively
+        # harmful: it launches a second, unused Playwright Chromium on every
+        # boot (and logs a scary error when that optional browser is absent)
+        # even though the SB/CDP session will serve the user.
         import platform
-        if platform.system() == 'Windows':
+        if platform.system() == 'Windows' and not _sb_owns_display:
             logger.debug("=" * 60)
             logger.debug("WINDOWS DETECTED - Checking Playwright installation...")
             self._check_playwright_installation()
@@ -2824,27 +2828,33 @@ class BrowserManager:
         logger.debug(f"BrowserManager initialized - Direct Chrome: {self.use_direct_chrome}")
     
     async def _check_playwright_installation_async(self):
-        """Check if Playwright and browsers are properly installed on Windows (async version)"""
+        """Check the Playwright browser binary without launching a browser.
+
+        The old check launched a complete throwaway Chromium during every
+        BrowserManager construction.  On Windows that added a cold browser
+        start to the real one and looked like an extra empty Chrome window.
+        Checking the executable path catches the same missing-browser install
+        without touching the user's live session.
+        """
         try:
+            from pathlib import Path
             from playwright.async_api import async_playwright
-            
-            logger.debug(f"[CHECK] Playwright async module imported successfully")
-            
-            # Try to start Playwright and check for Chromium
+
+            logger.debug("[CHECK] Playwright async module imported successfully")
             async with async_playwright() as p:
-                logger.debug(f"[CHECK] Async Playwright started successfully")
-                
-                # Check if chromium is available
-                try:
-                    # Try to launch a temporary browser to verify installation
-                    browser = await p.chromium.launch(headless=True)
-                    browser_type = browser.browser_type
-                    await browser.close()
-                    logger.debug(f"[CHECK] Chromium launched successfully - Browser type: {browser_type.name}")
-                except Exception as e:
-                    logger.error(f"[CHECK] Chromium launch failed: {e}")
-                    logger.error("FIX: Run 'playwright install chromium' to install browser binaries")
-                    logger.error("Or run: python -m playwright install chromium")
+                executable = Path(p.chromium.executable_path)
+                if executable.is_file():
+                    logger.debug(
+                        "[CHECK] Playwright chromium is installed: %s", executable
+                    )
+                    return
+                logger.error(
+                    "[CHECK] Playwright chromium executable is missing: %s", executable
+                )
+                logger.error(
+                    "FIX: Run '.venv\\Scripts\\python.exe -m playwright install chromium' "
+                    "on Windows, or 'python -m playwright install chromium' elsewhere"
+                )
         except ImportError as e:
             logger.error(f"[CHECK] Playwright not installed: {e}")
             logger.error("FIX: Run 'pip install playwright' then 'playwright install chromium'")
