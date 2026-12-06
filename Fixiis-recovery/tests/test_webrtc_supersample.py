@@ -285,6 +285,8 @@ import tempfile as _tempfile
 _req = source("requirements.txt")
 ok("opencv-python-headless==4.10.0.84" in _req and "numpy==2.0.0" in _req,
    "requirements pair NumPy 2.x with a NumPy-2-compatible OpenCV wheel")
+ok("Pillow==" in _req,
+   "requirements include Pillow so the fallback decoder is actually installed")
 with _tempfile.TemporaryDirectory() as _tmp:
     Path(_tmp, "cv2.py").write_text(
         'raise AttributeError("_ARRAY_API not found")\n', encoding="utf-8",

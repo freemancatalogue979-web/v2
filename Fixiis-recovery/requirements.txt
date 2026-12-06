@@ -39,6 +39,10 @@ aiortc==1.9.0
 # OpenCV 4.10+ is the first release line with NumPy 2.x-compatible wheels.
 opencv-python-headless==4.10.0.84
 numpy==2.0.0
+# Pillow is the fallback JPEG/PNG decoder when OpenCV cannot load, and is
+# also used by aiortc examples/tools. Installing it explicitly prevents the
+# "No module named 'PIL'" message on fresh Windows virtualenvs.
+Pillow==10.4.0
 
 # Async Libraries
 asyncio-dgram==2.1.2

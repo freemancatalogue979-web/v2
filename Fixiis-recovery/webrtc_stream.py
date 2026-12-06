@@ -44,19 +44,34 @@ logger = logging.getLogger(__name__)
 # NumPy 1.x) raising ``AttributeError: _ARRAY_API not found`` when imported
 # under NumPy 2.x. That is not an ImportError, but the correct response is
 # still to disable cv2 and continue with the PIL/WebRTC or SSCF fallback.
+_cv2_error = None
 try:
     import cv2  # noqa: F401
     CV2_AVAILABLE = True
 except Exception as e:
     CV2_AVAILABLE = False
-    logger.warning("OpenCV unavailable (%s); using PIL image decoding", e)
+    _cv2_error = e
 
+_pil_error = None
 try:
     from PIL import Image  # noqa: F401
     PIL_AVAILABLE = True
 except Exception as e:
     PIL_AVAILABLE = False
-    logger.warning("Pillow unavailable (%s); CDP image fallback disabled", e)
+    _pil_error = e
+
+if not CV2_AVAILABLE:
+    if PIL_AVAILABLE:
+        logger.warning("OpenCV unavailable (%s); using Pillow image decoding", _cv2_error)
+    else:
+        logger.warning("OpenCV unavailable (%s); no native image decoder", _cv2_error)
+if not PIL_AVAILABLE:
+    if CV2_AVAILABLE:
+        # Not a warning: OpenCV is the active decoder.  Pillow is only the
+        # backup path, and `pip install Pillow` enables it when needed.
+        logger.info("Pillow not installed; OpenCV image decoding is active")
+    else:
+        logger.warning("Pillow unavailable (%s); image decoding disabled", _pil_error)
 
 # aiortc is the WebRTC implementation we use.
 try:
