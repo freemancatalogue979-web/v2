@@ -386,7 +386,95 @@ if AIORTC_AVAILABLE:
        "real VP8 track decodes an odd 3x JPEG to an even frame off-loop")
 
 # ---------------------------------------------------------------------------
-# 6. Telegram navigation uses telegram_bot's real API, never main's missing symbol
+# 6. Sustainable capture cadence: high-DPR surfaces start below 60 fps and
+#    adaptive updates reach both capture throttling and the VP8 sender.
+# ---------------------------------------------------------------------------
+from config import CONFIG
+
+fps_session = NeoStreamingSession.__new__(NeoStreamingSession)
+fps_session.config = CONFIG
+fps_session.is_mobile = False
+fps_session._fps_min = 24
+fps_session._fps_max = 60
+ok(fps_session._initial_stream_fps(1280, 720) == 60,
+   "small surfaces may start at 60 fps")
+ok(fps_session._initial_stream_fps(2560, 1440) == 45,
+   "medium high-DPR surfaces start at a sustainable 45 fps")
+ok(fps_session._initial_stream_fps(3840, 2160) == 30,
+   "4K-class software VP8 surfaces start at 30 fps")
+fps_session.is_mobile = True
+ok(fps_session._initial_stream_fps(1170, 2532) == 30,
+   "mobile sessions stay at or below 30 fps")
+
+
+class _AdaptiveStreamer:
+    def __init__(self):
+        self.is_active = True
+        self.config = SimpleNamespace(target_fps=60)
+        self._video_track = SimpleNamespace(framerate=60)
+        self.set_calls = []
+
+    def set_target_fps(self, fps):
+        self.set_calls.append(fps)
+        self.config.target_fps = fps
+        self._video_track.framerate = fps
+
+
+fps_session._streamer = _AdaptiveStreamer()
+asyncio.run(fps_session._update_stream_fps(30))
+ok(fps_session._streamer.set_calls == [30], "adaptive FPS calls the streamer setter")
+ok(fps_session._streamer.config.target_fps == 30, "adaptive FPS updates capture config")
+ok(fps_session._streamer._video_track.framerate == 30,
+   "adaptive FPS updates the live VP8 track pacer")
+
+stream = WebRTCStreamer(WebRTCConfig(target_fps=60))
+stream._video_track = SimpleNamespace(framerate=60)
+stream._next_capture_accept_at = 123.0
+stream.set_target_fps(30)
+ok(stream.config.target_fps == 30 and stream._video_track.framerate == 30,
+   "streamer setter keeps capture and encoder pacers in sync")
+ok(stream._next_capture_accept_at == 0.0,
+   "a rate change starts a fresh capture cadence")
+
+throttle_stream = WebRTCStreamer(WebRTCConfig(target_fps=30))
+throttle_stream._screencast_running = False
+throttle_stream._cdp_client = None
+throttle_stream._stats["frames_throttled"] = 0
+accepted = []
+throttle_stream._ingest_raw_frame = lambda raw, fmt=None: accepted.append(raw)
+for i in range(60):
+    with patch("webrtc_stream.time.monotonic", return_value=1.0 + i / 60.0):
+        throttle_stream._on_screencast_frame({
+            "data": base64.b64encode(b"frame").decode(),
+            "sessionId": "s",
+        })
+ok(len(accepted) == 30,
+   "60 Hz compositor input is throttled to a 30 fps encode cadence")
+ok(throttle_stream._stats["frames_throttled"] == 30,
+   "surplus compositor frames are counted, not decoded")
+
+throttle45 = WebRTCStreamer(WebRTCConfig(target_fps=45))
+throttle45._screencast_running = False
+throttle45._cdp_client = None
+accepted45 = []
+throttle45._ingest_raw_frame = lambda raw, fmt=None: accepted45.append(raw)
+for i in range(60):
+    with patch("webrtc_stream.time.monotonic", return_value=1.0 + i / 60.0):
+        throttle45._on_screencast_frame({
+            "data": base64.b64encode(b"frame").decode(),
+            "sessionId": "s",
+        })
+ok(len(accepted45) == 45,
+   "phase-carried throttling does not round a 45 fps target down to 30")
+
+track = CDPVideoTrack(asyncio.Queue(), framerate=60)
+sender_stats = track.sender_stats()
+ok(sender_stats == {"send_fps": 0.0, "decode_ms": 0.0, "sent_frames": 0},
+   "sender timing starts clean and is available to the adaptive monitor")
+track.stop()
+
+# ---------------------------------------------------------------------------
+# 7. Telegram navigation uses telegram_bot's real API, never main's missing symbol
 # ---------------------------------------------------------------------------
 from config import CONFIG
 

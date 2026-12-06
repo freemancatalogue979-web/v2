@@ -5906,15 +5906,16 @@ function stopWebRTC(disable) {
     }
 }
 
-function scheduleWebRTCRetry() {
+function scheduleWebRTCRetry(delayMs) {
     const rtc = state.rtc;
     if (rtc.restartTimer || !rtc.enabled) return;
+    const wait = Math.max(250, Math.min(5000, Number(delayMs) || 1200));
     rtc.restartTimer = setTimeout(function () {
         rtc.restartTimer = null;
         if (!rtc.enabled || !state.ws || state.ws.readyState !== WebSocket.OPEN) return;
         stopWebRTC(false);
         startWebRTC();
-    }, 1200);
+    }, wait);
 }
 
 function startVideoPresentation() {
@@ -5998,6 +5999,18 @@ async function startWebRTC() {
             const video = streamVideoElement();
             if (!video) return;
             try {
+                // Chrome otherwise grows its jitter buffer after every tiny
+                // network hiccup, which is felt as delayed input and uneven
+                // playback.  A small explicit target keeps LAN/mobile play
+                // responsive while still absorbing normal packet jitter.
+                const receiver = event.receiver;
+                try {
+                    if (receiver && 'jitterBufferTarget' in receiver) {
+                        receiver.jitterBufferTarget = 50;
+                    } else if (receiver && 'playoutDelayHint' in receiver) {
+                        receiver.playoutDelayHint = 0.05;
+                    }
+                } catch (e) {}
                 video.srcObject = event.streams && event.streams[0]
                     ? event.streams[0]
                     : new MediaStream([event.track]);
@@ -6019,10 +6032,13 @@ async function startWebRTC() {
             } else if (st === 'failed' || st === 'closed') {
                 rtc.connected = false;
                 rtc.connecting = false;
-                scheduleWebRTCRetry();
+                scheduleWebRTCRetry(600);
             } else if (st === 'disconnected') {
+                // ICE often recovers by itself after a brief Wi-Fi/power-save
+                // hiccup.  Tearing down at 1.2 s turns a recoverable blip into
+                // a visible freeze; give it a longer grace period first.
                 rtc.connected = false;
-                scheduleWebRTCRetry();
+                scheduleWebRTCRetry(2500);
             }
         };
         let transceiver = null;

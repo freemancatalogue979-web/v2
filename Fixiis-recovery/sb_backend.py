@@ -2081,17 +2081,29 @@ class SBHandle:
             # ``no such window: target window already closed`` is permanent
             # for this target id.  Do not pay (and log) the same failed
             # ChromeDriver switch for every pointer sample.
-            message = str(exc).lower()
-            if ("target window already closed" in message
-                    or "web view not found" in message):
+            raw_message = str(exc)
+            message = raw_message.lower()
+            closed = ("target window already closed" in message
+                      or "web view not found" in message)
+            if closed:
                 self.retire_target(target_id)
+                # Expected lifecycle race, not a stacktrace-worthy warning.
+                # Keep one short line per target and, crucially, never write
+                # ChromeDriver's multi-kilobyte unresolved backtrace again on
+                # the input hot path.
+                throttled(
+                    logger, "sb-w3c-switch-" + str(target_id),
+                    "[SB][W3C-INPUT] target %s is closed; native input "
+                    "disabled for that tab", target_id, every=30.0,
+                )
             else:
                 self._native_target_retry_after[target_id] = now + 5.0
-            throttled(
-                logger, "sb-w3c-switch-" + str(target_id),
-                "[SB][W3C-INPUT] switch to target %s failed: %s", target_id, exc,
-                every=30.0,
-            )
+                detail = raw_message.splitlines()[0].strip() if raw_message else "unknown error"
+                throttled(
+                    logger, "sb-w3c-switch-" + str(target_id),
+                    "[SB][W3C-INPUT] switch to target %s failed: %s",
+                    target_id, detail, every=30.0,
+                )
             return False
 
     @staticmethod

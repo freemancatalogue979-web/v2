@@ -52,6 +52,8 @@ config = WebRTCConfig(
     capture_width=1170, capture_height=2532,
     is_mobile=True, supersample=True,
 )
+ok(WebRTCConfig().target_fps == 30,
+   "direct WebRTC users get the sustainable 30 fps default")
 streamer = WebRTCStreamer(config)
 params = streamer._build_screencast_params()
 ok(params.get("format") == "jpeg", "screencast uses JPEG for low-latency text")
@@ -199,6 +201,10 @@ ok("new RTCPeerConnection" in client, "client negotiates WebRTC")
 ok("requestVideoFrameCallback" in client, "client renders on video-frame callbacks")
 ok("magic !== 'SSCF'" in client, "client decodes SSCF binary frames")
 ok("webrtc_offer" in client and "webrtc_answer" in client, "client runs SDP offer/answer")
+ok("jitterBufferTarget" in client and "jitterBufferTarget = 50" in client,
+   "client bounds Chrome's jitter-buffer growth for smooth low-latency play")
+ok("scheduleWebRTCRetry(2500)" in client,
+   "a transient ICE disconnect gets a recovery grace period before teardown")
 ok("type: 'input_rects'" in client and "message.type === 'input_rects'" in client or
    "case 'input_rects'" in client, "client consumes server input rectangles")
 ok("visualViewport" in client and "keyboardUp" in client,

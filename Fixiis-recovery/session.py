@@ -2045,12 +2045,14 @@ class NeoStreamingSession:
             surface_height = css_height * scale
             self._physical_viewport_width = css_width
             self._physical_viewport_height = css_height
+            start_fps = self._initial_stream_fps(surface_width, surface_height)
+            self.current_fps = start_fps
 
             webrtc_config = WebRTCConfig(
                 method="cdp",
                 cdp_format="jpeg",
                 cdp_quality=92,
-                target_fps=self.config.target_fps if not self.is_mobile else min(30, self.config.target_fps),
+                target_fps=start_fps,
                 css_width=css_width,
                 css_height=css_height,
                 scale=scale,
@@ -2191,8 +2193,33 @@ class NeoStreamingSession:
             except Exception as e:
                 log_error(f"[Error] {e}")
 
+    def _initial_stream_fps(self, surface_width: int, surface_height: int) -> int:
+        """Pick a sustainable first frame rate for the actual encode surface.
+
+        A 2x/3x desktop frame can exceed 4K.  Starting VP8 at 60 fps on such a
+        surface overloads the Windows encoder before the adaptive controller
+        has enough samples, which feels like frozen/jerky playback.  Start at
+        a rate the CPU can hold, then let measured sender throughput raise it.
+        """
+        try:
+            configured = max(1, int(self.config.target_fps))
+        except (TypeError, ValueError):
+            configured = 30
+        floor = max(1, min(configured, int(getattr(self, "_fps_min", 24) or 24)))
+        ceiling = max(floor, min(configured, int(getattr(self, "_fps_max", 60) or 60)))
+        pixels = max(1, int(surface_width) * int(surface_height))
+        if getattr(self, "is_mobile", False):
+            sustainable = 30
+        elif pixels > 6_000_000:
+            sustainable = 30
+        elif pixels > 3_000_000:
+            sustainable = 45
+        else:
+            sustainable = 60
+        return max(floor, min(ceiling, sustainable))
+
     async def _stream_monitor(self):
-        """Monitor streaming health and adjust FPS adaptively"""
+        """Monitor measured WebRTC sender health and adjust FPS adaptively."""
         while self.is_active:
             try:
                 await asyncio.sleep(5.0)  # Check every 5 seconds
@@ -2200,47 +2227,79 @@ class NeoStreamingSession:
                 if self._streamer and self._streamer.is_active:
                     stats = self._streamer.get_stats()
 
-                    # WebRTCStreamer reports frames_received; the legacy CDPStreamer
-                    # reported frames_sent. Both indicate total frame throughput so
-                    # the drop-rate math is identical.
-                    frames_total = stats.get('frames_sent', stats.get('frames_received', 0))
+                    # Queue drops happen at ingest; sender fps is measured in
+                    # CDPVideoTrack.recv and includes decode + VP8 encode time.
+                    frames_total = int(stats.get('frames_received', 0) or 0)
+                    dropped_total = int(stats.get('frames_dropped', 0) or 0)
+                    previous = getattr(self, "_stream_monitor_counts", None)
+                    self._stream_monitor_counts = (frames_total, dropped_total)
+                    if previous is None:
+                        frame_delta = dropped_delta = 0
+                    else:
+                        frame_delta = max(0, frames_total - previous[0])
+                        dropped_delta = max(0, dropped_total - previous[1])
+                    drop_total = frame_delta + dropped_delta
+                    drop_rate = (dropped_delta / drop_total) if drop_total > 0 else 0.0
 
-                    if frames_total > 0:
-                        # Calculate frame drop rate
-                        total = frames_total + stats.get('frames_dropped', 0)
-                        drop_rate = stats.get('frames_dropped', 0) / total if total > 0 else 0
+                    sender_fps = float(stats.get('webrtc_send_fps', 0) or 0)
+                    target_fps = max(1, int(self.current_fps or 0))
+                    sender_loaded = sender_fps > 0 and sender_fps < (target_fps * 0.82)
+                    queue_loaded = drop_rate > self._fps_drop_threshold
+                    now = time.monotonic()
 
-                        # Adaptive FPS logic
-                        if self._adaptive_fps_enabled:
-                            if drop_rate > self._fps_drop_threshold:
-                                # Frame drops detected - reduce FPS
-                                self._consecutive_drops += 1
-                                self._consecutive_recoveries = 0
+                    if self._adaptive_fps_enabled:
+                        if sender_fps <= 0:
+                            # No WebRTC sender yet (WebRTC still negotiating,
+                            # or the WS fallback is active).  Its zero fps is
+                            # not overload evidence; adapting here would raise
+                            # the rate before the first encoder sample exists.
+                            self._consecutive_drops = 0
+                            self._consecutive_recoveries = 0
+                        elif sender_loaded or queue_loaded:
+                            self._consecutive_drops += 1
+                            self._consecutive_recoveries = 0
 
-                                if self._consecutive_drops >= 2 and self.current_fps > self._fps_min:
-                                    new_fps = max(self._fps_min, self.current_fps - 10)
-                                    if new_fps != self.current_fps:
-                                        self.current_fps = new_fps
-                                        await self._update_stream_fps(new_fps)
-                                        log(f"Adaptive FPS: Reducing to {new_fps} FPS (drop rate: {drop_rate*100:.1f}%)")
-                                        self._consecutive_drops = 0
+                            if self._consecutive_drops >= 2 and self.current_fps > self._fps_min:
+                                # A severe miss can skip a step; gradually
+                                # probing downward is what finds the smooth
+                                # rate quickly without a long frozen startup.
+                                step = 20 if sender_fps < target_fps * 0.55 else 10
+                                new_fps = max(self._fps_min, self.current_fps - step)
+                                if new_fps != self.current_fps:
+                                    self.current_fps = new_fps
+                                    # Do not immediately probe the rate that
+                                    # just overloaded the encoder again.
+                                    self._fps_max = max(self._fps_min, min(self._fps_max, new_fps + 5))
+                                    self._fps_recovery_hold_until = now + 30.0
+                                    await self._update_stream_fps(new_fps)
+                                    log(f"Adaptive FPS: Reducing to {new_fps} FPS "
+                                        f"(sender={sender_fps:.1f}, drop={drop_rate*100:.1f}%)")
+                                    self._consecutive_drops = 0
 
-                            elif drop_rate < self._fps_recovery_threshold:
-                                # Good performance - increase FPS back
+                        else:
+                            self._consecutive_drops = 0
+                            hold_until = getattr(self, "_fps_recovery_hold_until", 0.0)
+                            sender_stable = sender_fps >= (target_fps * 0.94)
+                            if (sender_stable
+                                    and drop_rate < self._fps_recovery_threshold
+                                    and now >= hold_until):
                                 self._consecutive_recoveries += 1
-                                self._consecutive_drops = 0
-
-                                if self._consecutive_recoveries >= 3 and self.current_fps < self._fps_max:
+                                if self._consecutive_recoveries >= 6 and self.current_fps < self._fps_max:
                                     new_fps = min(self._fps_max, self.current_fps + 5)
                                     if new_fps != self.current_fps:
                                         self.current_fps = new_fps
                                         await self._update_stream_fps(new_fps)
                                         log(f"Adaptive FPS: Increasing to {new_fps} FPS (stable)")
                                         self._consecutive_recoveries = 0
+                            else:
+                                self._consecutive_recoveries = 0
 
-                        log(f"Stream Stats: FPS={stats.get('actual_fps', 0)}, "
-                             f"frames={frames_total}, dropped={stats.get('frames_dropped', 0)} ({drop_rate*100:.1f}%), "
-                             f"webrtc_state={stats.get('webrtc_state', 'n/a')}")
+                    log(f"Stream Stats: FPS={stats.get('actual_fps', 0)}, "
+                         f"sender={sender_fps:.1f}/{target_fps}, "
+                         f"decode={stats.get('webrtc_decode_ms', 0)}ms, "
+                         f"frames={frames_total}, dropped={dropped_total} "
+                         f"({drop_rate*100:.1f}% window), "
+                         f"webrtc_state={stats.get('webrtc_state', 'n/a')}")
 
             except asyncio.CancelledError:
                 break
@@ -2248,14 +2307,20 @@ class NeoStreamingSession:
                 log_error(f"[Error] {e}")
 
     async def _update_stream_fps(self, new_fps: int):
-        """Update the stream FPS dynamically"""
+        """Apply an adaptive FPS to capture throttling and VP8 pacing."""
         try:
             if self._streamer and self._streamer.is_active:
-                # WebRTCStreamer stores target_fps on its config object
-                if hasattr(self._streamer, 'target_fps'):
-                    self._streamer.target_fps = new_fps
-                elif hasattr(self._streamer, 'config') and hasattr(self._streamer.config, 'target_fps'):
-                    self._streamer.config.target_fps = new_fps
+                setter = getattr(self._streamer, "set_target_fps", None)
+                if callable(setter):
+                    setter(new_fps)
+                else:
+                    if hasattr(self._streamer, 'target_fps'):
+                        self._streamer.target_fps = new_fps
+                    if hasattr(self._streamer, 'config') and hasattr(self._streamer.config, 'target_fps'):
+                        self._streamer.config.target_fps = new_fps
+                    track = getattr(self._streamer, "_video_track", None)
+                    if track is not None:
+                        track.framerate = int(new_fps)
                 log(f"Stream FPS updated to {new_fps}")
         except Exception as e:
             log_error(f"Error updating FPS: {e}")

@@ -110,10 +110,12 @@ class UltraConfig:
     # behaviour (smaller frames, visibly softer).
     stream_dpr: float = 2.0
 
-    # Adaptive FPS Settings - ENABLED for 60 FPS
+    # Adaptive FPS Settings - 60 FPS is a ceiling, not a promise.  Software
+    # VP8 encoding a 2x/3x desktop surface cannot hold 60 fps on many Windows
+    # machines; a stable 24-45 fps feels much smoother than an unstable 60.
     adaptive_fps: bool = True  # Enabled - allows dynamic FPS adjustment
-    fps_min: int = 60  # Minimum FPS (60 FPS target)
-    fps_max: int = 60  # Maximum FPS (locked at 60 FPS)
+    fps_min: int = 24  # Floor for overloaded high-DPR sessions
+    fps_max: int = 60  # Maximum FPS when the sender can sustain it
     fps_drop_threshold: float = 0.1  # Drop FPS if >10% frames dropped
     fps_recovery_threshold: float = 0.02  # Recover FPS if <2% frames dropped
 

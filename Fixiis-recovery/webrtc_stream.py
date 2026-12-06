@@ -287,8 +287,10 @@ class WebRTCConfig:
     cdp_quality: int = field(default_factory=lambda: int(os.environ.get("WEBRTC_CDP_QUALITY") or 92))
     every_nth_frame: int = 1
 
-    # Target FPS
-    target_fps: int = 60
+    # Target FPS.  High-DPR software VP8 encoding cannot sustain 60 fps on
+    # many Windows machines; the session selects a sustainable starting rate
+    # and adapts it from measured send throughput.
+    target_fps: int = 30
 
     # Logical CSS viewport (matches viewer window in CSS pixels)
     css_width: int = 0
@@ -375,6 +377,13 @@ class CDPVideoTrack(VideoStreamTrack):
         self._frame_count = 0
         self._last_log_time = 0.0
         self._last_frame_buffer = None
+        # Sender-side timing.  Screencast capture FPS says nothing about how
+        # fast aiortc can decode and VP8-encode those frames; these measured
+        # values drive the session's adaptive frame-rate controller.
+        self._sent_frames = 0
+        self._last_recv_at = 0.0
+        self._send_interval_avg = 0.0
+        self._decode_ms_avg = 0.0
         # JPEG/PNG decode of a 3x surface is CPU-heavy (often 10-30 ms).
         # Doing it inline in the asyncio loop stalls websocket input and ICE
         # timers; a single private worker keeps decode off the event loop
@@ -451,6 +460,16 @@ class CDPVideoTrack(VideoStreamTrack):
                 except Exception:
                     pass
 
+    def sender_stats(self) -> Dict[str, float]:
+        """Measured WebRTC sender throughput, not screencast capture FPS."""
+        interval = self._send_interval_avg
+        fps = (1.0 / interval) if interval > 0 else 0.0
+        return {
+            "send_fps": round(fps, 1),
+            "decode_ms": round(self._decode_ms_avg, 2),
+            "sent_frames": int(self._sent_frames),
+        }
+
     async def recv(self):
         """Return the freshest decoded VideoFrame immediately (latest-wins)."""
         import numpy as np
@@ -473,7 +492,13 @@ class CDPVideoTrack(VideoStreamTrack):
 
         frame = None
         if latest_bytes is not None:
+            decode_started = time.perf_counter()
             frame = await self._decode_frame_async(latest_bytes)
+            decode_ms = (time.perf_counter() - decode_started) * 1000.0
+            if self._decode_ms_avg <= 0:
+                self._decode_ms_avg = decode_ms
+            else:
+                self._decode_ms_avg = (self._decode_ms_avg * 0.85) + (decode_ms * 0.15)
             if frame is not None:
                 self._frame_count += 1
                 self._last_frame_buffer = frame
@@ -486,6 +511,16 @@ class CDPVideoTrack(VideoStreamTrack):
                 blank = np.zeros((fh, fw, 3), dtype=np.uint8)
                 frame = VideoFrame.from_ndarray(blank, format="rgb24")
 
+        now = time.perf_counter()
+        if self._last_recv_at > 0:
+            interval = now - self._last_recv_at
+            if interval > 0:
+                if self._send_interval_avg <= 0:
+                    self._send_interval_avg = interval
+                else:
+                    self._send_interval_avg = (self._send_interval_avg * 0.85) + (interval * 0.15)
+        self._last_recv_at = now
+        self._sent_frames += 1
         frame.pts = pts
         frame.time_base = time_base
         return frame
@@ -549,11 +584,16 @@ class WebRTCStreamer:
         self._stats = {
             "frames_received": 0,
             "frames_dropped": 0,
+            "frames_throttled": 0,
             "frames_sent": 0,
             "ws_fallback_sent": 0,
             "screencast_restarts": 0,
             "webrtc_state": "new" if AIORTC_AVAILABLE else "ws_fallback",
         }
+        # CDP screencasts can arrive at the display refresh rate even when a
+        # slower WebRTC encoder cannot consume them.  Ack every frame but only
+        # base64-decode/ingest at the configured target rate.
+        self._next_capture_accept_at = 0.0
 
     # ------------------------------------------------------------------ #
     # Lifecycle
@@ -609,6 +649,19 @@ class WebRTCStreamer:
     def set_frame_callback(self, callback) -> None:
         self._admin_frame_callback = callback
         return None
+
+    def set_target_fps(self, fps: int) -> None:
+        """Apply an adaptive rate to both capture throttling and VP8 pacing."""
+        try:
+            value = max(1, min(120, int(fps)))
+        except (TypeError, ValueError):
+            return
+        self.config.target_fps = value
+        if self._video_track is not None:
+            self._video_track.framerate = value
+        # Do not let an old timestamp force/suppress the next frame after a
+        # rate change.  The following capture starts a fresh cadence.
+        self._next_capture_accept_at = 0.0
 
     async def rebind_websocket(self, websocket: Any) -> None:
         """Re-bind control/fallback WebSocket on client reconnect and close stale PC."""
@@ -1092,15 +1145,34 @@ class WebRTCStreamer:
                 pass
 
     def _on_screencast_frame(self, frame_data: Dict[str, Any]):
-        """CDP Page.screencastFrame handler — acks immediately and pushes frame."""
+        """CDP Page.screencastFrame handler — acks immediately, then keeps the
+        newest frame within the encoder's sustainable cadence."""
         try:
             image_data = frame_data.get("data", "")
             session_id = frame_data.get("sessionId", "")
             if not image_data or not session_id:
                 return
 
+            # Acking first is important: Chrome must keep producing damage
+            # even when we intentionally discard surplus frames.
             if self._cdp_client and self._screencast_running:
                 asyncio.create_task(self._ack_frame_fast(session_id))
+
+            now = time.monotonic()
+            target_fps = max(1, min(120, int(self.config.target_fps or 30)))
+            period = 1.0 / target_fps
+            # Phase-carry the accept schedule instead of measuring only from
+            # the last accepted frame.  The old threshold rounded 45 fps down
+            # to 30 fps on a 60 Hz compositor; this keeps the requested cadence
+            # for 24/30/45/60 and skips the surplus before base64 decode.
+            next_accept = getattr(self, "_next_capture_accept_at", 0.0)
+            if next_accept > 0 and (now + 0.001) < next_accept:
+                self._stats["frames_throttled"] = self._stats.get("frames_throttled", 0) + 1
+                return
+            if next_accept <= 0 or now > next_accept + period:
+                self._next_capture_accept_at = now + period
+            else:
+                self._next_capture_accept_at = next_accept + period
 
             frame_bytes = base64.b64decode(image_data) if isinstance(image_data, str) else image_data
             self._ingest_raw_frame(frame_bytes, fmt=self.config.cdp_format)
@@ -1285,6 +1357,8 @@ class WebRTCStreamer:
         if fw <= 0 or fh <= 0:
             fw = self.config.capture_width
             fh = self.config.capture_height
+        video_track = getattr(self, "_video_track", None)
+        sender = video_track.sender_stats() if video_track is not None else {}
         return {
             "method": "webrtc" if AIORTC_AVAILABLE else "cdp_sscf",
             "cdp_format": self.config.cdp_format,
@@ -1294,10 +1368,14 @@ class WebRTCStreamer:
             "target_fps": self.config.target_fps,
             "frames_received": self._stats["frames_received"],
             "frames_dropped": self._stats["frames_dropped"],
+            "frames_throttled": self._stats.get("frames_throttled", 0),
             "ws_fallback_sent": self._stats["ws_fallback_sent"],
             "screencast_restarts": self._stats["screencast_restarts"],
             "queue_size": self._frame_queue.qsize(),
             "queue_max": self.config.max_queue_size,
+            "webrtc_send_fps": sender.get("send_fps", 0),
+            "webrtc_decode_ms": sender.get("decode_ms", 0),
+            "webrtc_frames_sent": sender.get("sent_frames", 0),
             "webrtc_state": self._stats["webrtc_state"],
             "uptime_seconds": round(elapsed, 1),
             "actual_fps": round(self._stats["frames_received"] / max(elapsed, 1), 1),
