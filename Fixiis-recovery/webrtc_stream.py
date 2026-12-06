@@ -20,6 +20,7 @@ Key design (aligned with supersample-chrome-cdp):
 
 import asyncio
 import base64
+import concurrent.futures
 import io
 import logging
 import os
@@ -359,6 +360,11 @@ class CDPVideoTrack(VideoStreamTrack):
         self._frame_count = 0
         self._last_log_time = 0.0
         self._last_frame_buffer = None
+        # JPEG/PNG decode of a 3x surface is CPU-heavy (often 10-30 ms).
+        # Doing it inline in the asyncio loop stalls websocket input and ICE
+        # timers; a single private worker keeps decode off the event loop
+        # without spawning a new thread per frame.
+        self._decode_executor: Optional[concurrent.futures.ThreadPoolExecutor] = None
         self._fallback_size = (
             max(2, int(fallback_size[0]) & ~1),
             max(2, int(fallback_size[1]) & ~1),
@@ -404,6 +410,32 @@ class CDPVideoTrack(VideoStreamTrack):
 
         return None
 
+    async def _decode_frame_async(self, data: bytes):
+        if self._decode_executor is None:
+            self._decode_executor = concurrent.futures.ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="sscf-decode",
+            )
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(
+            self._decode_executor, self._decode_to_video_frame, data,
+        )
+
+    def stop(self) -> None:
+        try:
+            parent_stop = getattr(super(), "stop", None)
+            if callable(parent_stop):
+                parent_stop()
+        finally:
+            executor = self._decode_executor
+            self._decode_executor = None
+            if executor is not None:
+                try:
+                    executor.shutdown(wait=False, cancel_futures=True)
+                except TypeError:
+                    executor.shutdown(wait=False)
+                except Exception:
+                    pass
+
     async def recv(self):
         """Return the freshest decoded VideoFrame immediately (latest-wins)."""
         import numpy as np
@@ -426,7 +458,7 @@ class CDPVideoTrack(VideoStreamTrack):
 
         frame = None
         if latest_bytes is not None:
-            frame = self._decode_to_video_frame(latest_bytes)
+            frame = await self._decode_frame_async(latest_bytes)
             if frame is not None:
                 self._frame_count += 1
                 self._last_frame_buffer = frame
@@ -493,6 +525,9 @@ class WebRTCStreamer:
         self._screenshot_task: Optional[asyncio.Task] = None
         self._ws_fallback_task: Optional[asyncio.Task] = None
         self._seed_task: Optional[asyncio.Task] = None
+        self._nudge_task: Optional[asyncio.Task] = None
+        self._capture_still_lock = asyncio.Lock()
+        self._capture_still_active = False
         self._shutdown_event = asyncio.Event()
 
         # Stats
@@ -588,7 +623,13 @@ class WebRTCStreamer:
     async def _close_pc(self) -> None:
         pc = self._pc
         self._pc = None
+        track = self._video_track
         self._video_track = None
+        if track is not None:
+            try:
+                track.stop()
+            except Exception:
+                pass
         if pc is not None:
             try:
                 await pc.close()
@@ -606,6 +647,7 @@ class WebRTCStreamer:
             self._screenshot_task,
             self._ws_fallback_task,
             self._seed_task,
+            self._nudge_task,
         ):
             if task and not task.done():
                 task.cancel()
@@ -619,6 +661,7 @@ class WebRTCStreamer:
         self._screenshot_task = None
         self._ws_fallback_task = None
         self._seed_task = None
+        self._nudge_task = None
 
         await self._stop_cdp_screencast()
         await self._close_pc()
@@ -850,41 +893,56 @@ class WebRTCStreamer:
 
     async def capture_still(self) -> Optional[bytes]:
         """Capture an explicit super-sampled still via Page.captureScreenshot
-        at scale=N (Strategy B from supersample-chrome-cdp) for static pages."""
+        at scale=N (Strategy B from supersample-chrome-cdp) for static pages.
+
+        Only one capture may be in flight.  Navigation, keyboard, click and
+        watchdog nudges can otherwise stack identical full-resolution
+        screenshots on the CDP socket at exactly the moment input needs it.
+        """
         if not self._cdp_client or not self._is_streaming:
             return None
-        try:
-            fmt = (self.config.cdp_format or "jpeg").lower()
-            if fmt not in ("jpeg", "png"):
-                fmt = "jpeg"
-            params: Dict[str, Any] = {
-                "format": fmt,
-                "captureBeyondViewport": False,
-                "fromSurface": True,
-            }
-            if fmt == "jpeg":
-                params["quality"] = max(60, min(100, int(self.config.cdp_quality or 92)))
-            if self.config.css_width > 0 and self.config.css_height > 0:
-                params["clip"] = {
-                    "x": 0,
-                    "y": 0,
-                    "width": float(self.config.css_width),
-                    "height": float(self.config.css_height),
-                    "scale": float(max(1, int(self.config.scale))),
-                }
-            res = await asyncio.wait_for(
-                self._cdp_client.send("Page.captureScreenshot", params),
-                timeout=4.0,
-            )
-            b64 = (res or {}).get("data")
-            if not b64:
-                return None
-            raw = base64.b64decode(b64) if isinstance(b64, str) else b64
-            self._ingest_raw_frame(raw, fmt=fmt)
-            return raw
-        except Exception as e:
-            logger.debug(f"capture_still skipped: {e}")
+        # Set the flag before the first await: two tasks on one event loop
+        # cannot both pass this check.  The lock is retained for callers from
+        # different loops/threads; the flag is the cheap same-loop fast path.
+        if getattr(self, "_capture_still_active", False):
             return None
+        self._capture_still_active = True
+        try:
+            async with self._capture_still_lock:
+                try:
+                    fmt = (self.config.cdp_format or "jpeg").lower()
+                    if fmt not in ("jpeg", "png"):
+                        fmt = "jpeg"
+                    params: Dict[str, Any] = {
+                        "format": fmt,
+                        "captureBeyondViewport": False,
+                        "fromSurface": True,
+                    }
+                    if fmt == "jpeg":
+                        params["quality"] = max(60, min(100, int(self.config.cdp_quality or 92)))
+                    if self.config.css_width > 0 and self.config.css_height > 0:
+                        params["clip"] = {
+                            "x": 0,
+                            "y": 0,
+                            "width": float(self.config.css_width),
+                            "height": float(self.config.css_height),
+                            "scale": float(max(1, int(self.config.scale))),
+                        }
+                    res = await asyncio.wait_for(
+                        self._cdp_client.send("Page.captureScreenshot", params),
+                        timeout=4.0,
+                    )
+                    b64 = (res or {}).get("data")
+                    if not b64:
+                        return None
+                    raw = base64.b64decode(b64) if isinstance(b64, str) else b64
+                    self._ingest_raw_frame(raw, fmt=fmt)
+                    return raw
+                except Exception as e:
+                    logger.debug(f"capture_still skipped: {e}")
+                    return None
+        finally:
+            self._capture_still_active = False
 
     async def _ensure_initial_frame(self, delay: float = 0.12) -> None:
         """Ensure Frame #1 arrives promptly even on a 100% static document."""
@@ -901,9 +959,28 @@ class WebRTCStreamer:
             pass
 
     async def nudge_repaint(self) -> None:
-        """Request a fresh frame after navigation, resize, or WebRTC connect."""
+        """Request a fresh frame after navigation, resize, or WebRTC connect.
+
+        Input handlers call this on clicks, keystrokes and mouse-up.  Without
+        coalescing, a fast typist starts dozens of 60 ms timers and potentially
+        dozens of full super-sampled screenshot captures, all competing with
+        the screencast and the input path itself.  Concurrent nudges share one
+        worker; a direct caller still waits for that worker to finish.
+        """
         if not self._is_streaming:
             return
+        task = self._nudge_task
+        if task is None or task.done():
+            self._nudge_task = asyncio.create_task(self._nudge_repaint_once())
+            task = self._nudge_task
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            # A cancelled websocket/input caller must not cancel the shared
+            # repaint for the other callers awaiting the same frame.
+            raise
+
+    async def _nudge_repaint_once(self) -> None:
         before = self._stats["frames_received"]
         await asyncio.sleep(0.06)
         if self._stats["frames_received"] == before:

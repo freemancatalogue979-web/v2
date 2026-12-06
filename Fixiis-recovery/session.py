@@ -1604,6 +1604,47 @@ class NeoStreamingSession:
         except Exception:
             pass
         return f"page_{len(self.pages) + 1}_{int(time.time() * 1000)}"
+
+    @staticmethod
+    def _page_target_identity(page) -> Optional[str]:
+        """Best-effort stable identity for the renderer behind a page.
+
+        SeleniumBase pages expose their CDP ``_target_id`` while Playwright
+        pages expose a ``guid``.  Comparing this identity prevents a lifecycle
+        duplicate of one renderer from being treated as a second tab.
+        """
+        if page is None:
+            return None
+        for attr in ("_target_id", "target_id", "guid"):
+            try:
+                value = getattr(page, attr, None)
+            except Exception:
+                value = None
+            if value:
+                return str(value)
+        return None
+
+    @classmethod
+    def _pages_share_target(cls, first, second) -> bool:
+        if first is None or second is None:
+            return False
+        if first is second:
+            return True
+        first_id = cls._page_target_identity(first)
+        second_id = cls._page_target_identity(second)
+        return bool(first_id and second_id and first_id == second_id)
+
+    @staticmethod
+    def _page_is_live(page) -> bool:
+        if page is None:
+            return False
+        try:
+            is_closed = getattr(page, "is_closed", None)
+            if callable(is_closed):
+                return not bool(is_closed())
+            return not bool(getattr(page, "_closed", False))
+        except Exception:
+            return False
     
     def _setup_page_listeners(self):
         """Set up event listeners for new pages (popups/tabs)"""
@@ -1618,6 +1659,20 @@ class NeoStreamingSession:
     async def _handle_new_page(self, page):
         """Handle new page popup/tab creation - switch to new tab and close old one"""
         try:
+            if not self._page_is_live(page):
+                log("[TABS] Ignoring new page event for an already-closed target")
+                return
+
+            # A target lifecycle race must never turn one renderer into two
+            # session tabs.  If we already track this exact CDP/Playwright
+            # target, keep the existing live SBPage and ignore the duplicate.
+            # Otherwise the code below would close the "old" page — which is
+            # the same renderer — and leave streaming/input on a dead target.
+            for existing_id, existing_page in list(self.pages.items()):
+                if self._pages_share_target(existing_page, page):
+                    log(f"[TABS] Ignoring duplicate page event for target already tracked as {existing_id}")
+                    return
+
             page_id = self._generate_page_id(page)
             log(f"[TABS] New page detected: {page_id} - {page.url}")
 
@@ -1626,14 +1681,7 @@ class NeoStreamingSession:
             old_page_id = self.active_page_id
 
             # Check if old page is still valid before we close it later
-            old_page_valid = False
-            if old_page and old_page_id:
-                try:
-                    # Check if old page is still open
-                    if not old_page.is_closed():
-                        old_page_valid = True
-                except Exception:
-                    old_page_valid = False
+            old_page_valid = self._page_is_live(old_page) and bool(old_page_id)
 
             # Add the new page to our tracking
             self.pages[page_id] = page
@@ -1650,10 +1698,11 @@ class NeoStreamingSession:
 
             if switch_success:
                 # Only close old tab if we successfully switched to the new one
-                if old_page_valid and old_page_id and old_page_id != page_id:
+                if (old_page_valid and old_page_id and old_page_id != page_id
+                        and not self._pages_share_target(old_page, page)):
                     try:
                         # Check again before closing
-                        if not old_page.is_closed():
+                        if self._page_is_live(old_page):
                             log(f"[TABS] Closing old tab: {old_page_id}")
                             await old_page.close()
                     except Exception as e:
@@ -1674,9 +1723,12 @@ class NeoStreamingSession:
             # If we closed the active page, switch to another one
             if self.active_page_id == page_id:
                 self.active_page_id = None
-                if self.pages:
-                    # Switch to the first remaining page
-                    new_active_id = next(iter(self.pages.keys()))
+                new_active_id = next(
+                    (pid for pid, candidate in self.pages.items()
+                     if self._page_is_live(candidate)),
+                    None,
+                )
+                if new_active_id:
                     log(f"[TABS] Active page closed, switching to: {new_active_id}")
                     # Use safe switch method to handle any errors
                     asyncio.create_task(self._safe_switch_to_tab(new_active_id))
@@ -1686,12 +1738,25 @@ class NeoStreamingSession:
             log_error(f"[TABS] Error handling page close: {e}")
     
     def get_active_page(self) -> Optional[Any]:
-        """Get the currently active page for streaming/input"""
-        if self.active_page_id and self.active_page_id in self.pages:
-            return self.pages[self.active_page_id]
-        # Fallback to first available page
-        if self.pages:
-            return next(iter(self.pages.values()))
+        """Get the currently active, live page for streaming/input.
+
+        A closed page used to be returned forever when it remained in the
+        ``pages`` dict (or was the first entry), so every input event kept
+        targeting a dead renderer.  Liveness is part of the lookup contract.
+        """
+        active_id = self.active_page_id
+        if active_id and active_id in self.pages:
+            page = self.pages[active_id]
+            if self._page_is_live(page):
+                return page
+            # Drop the dead object so later lookups cannot resurrect it.
+            self.pages.pop(active_id, None)
+            self.active_page_id = None
+        for page_id, page in list(self.pages.items()):
+            if self._page_is_live(page):
+                if self.active_page_id != page_id:
+                    self.active_page_id = page_id
+                return page
         return None
 
     def _sync_dom_capture(self):
@@ -1768,7 +1833,7 @@ class NeoStreamingSession:
             page = self.pages[page_id]
             
             # Check if page is still valid before trying to switch
-            if page.is_closed():
+            if not self._page_is_live(page):
                 # FIX 2: Graceful handling instead of error
                 log(f"[TABS] Page {page_id} already closed, removing from tracking")
                 # Remove closed page from tracking
@@ -1778,8 +1843,12 @@ class NeoStreamingSession:
                 # If this was the active page, switch to another one
                 if self.active_page_id == page_id:
                     self.active_page_id = None
-                    if self.pages:
-                        new_active_id = next(iter(self.pages.keys()))
+                    new_active_id = next(
+                        (pid for pid, candidate in self.pages.items()
+                         if self._page_is_live(candidate)),
+                        None,
+                    )
+                    if new_active_id:
                         log(f"[TABS] Active page closed, switching to: {new_active_id}")
                         return await self._safe_switch_to_tab(new_active_id)
                 return False
@@ -1790,6 +1859,14 @@ class NeoStreamingSession:
             except Exception as e:
                 # FIX 2: Don't log as error, just continue
                 log(f"[TABS] Warning bringing page to front: {e}")
+
+            # The target can close while the foreground call is in flight.
+            # Never promote a page that died during the switch itself.
+            if not self._page_is_live(page):
+                self.pages.pop(page_id, None)
+                if self.active_page_id == page_id:
+                    self.active_page_id = None
+                return False
             
             # Update active page ID
             old_page_id = self.active_page_id
@@ -3698,10 +3775,12 @@ TO
 FULL URL
 {display_new}"""
             
-            # Send to Telegram via main.py function
+            # Send via the same telegram_bot entry point used by the API and
+            # session manager.  ``main`` never exported this symbol, so every
+            # navigation logged an import error and dropped the notification.
             try:
-                from main import send_telegram_notification
-                await send_telegram_notification(message.strip())
+                from telegram_bot import send_telegram_notification
+                await send_telegram_notification(message.strip(), CONFIG)
             except Exception as e:
                 log_error(f"[Telegram Nav Error] {e}")
                     

@@ -599,12 +599,24 @@ class _Mouse:
 
     async def move(self, x: float, y: float) -> None:
         self._x, self._y = float(x), float(y)
-        if await self._native("move"):
-            return
-        await _safe_input_send(self._page._session, "Input.dispatchMouseEvent", {
+        params = {
             "type": "mouseMoved", "x": self._x, "y": self._y,
             "button": "none", "buttons": self._buttons, "pointerType": "mouse",
-        })
+        }
+        if self._buttons:
+            # A drag must stay on the trusted pointer path so sites that
+            # gate on pointer capture keep seeing one continuous gesture.
+            if await self._native("move"):
+                return
+            await _safe_input_send(self._page._session, "Input.dispatchMouseEvent", params)
+            return
+        # Plain hover is the highest-volume input event.  It does not need
+        # trusted activation, and sending it through ChromeDriver's W3C
+        # endpoint serialises every sample behind several HTTP round-trips.
+        # CDP is already attached to this exact page target.
+        if await _safe_input_send(self._page._session, "Input.dispatchMouseEvent", params):
+            return
+        await self._native("move")
 
     async def down(self, button: str = "left", click_count: int = 1) -> None:
         bit = self._BUTTON_BITS.get(button, 1)
@@ -782,6 +794,12 @@ class SBPage:
     def _mark_closed(self) -> None:
         if not self._closed:
             self._closed = True
+            try:
+                handle = self._ctx._handle
+                if handle is not None:
+                    handle.invalidate_target(self._target_id)
+            except Exception:
+                pass
             for cb in list(self._listeners.get("close", ())):
                 try:
                     cb(self)
@@ -1499,18 +1517,28 @@ class SBContext:
         # adopted tab stays invisible — navigation then succeeds on paper
         # while the visible window never changes ("only opens google.com").
         self._creating_page_requests += 1
+        page = None
+        tid = None
         try:
             res = await self._browser._client.send("Target.createTarget", {"url": "about:blank"})
-        finally:
-            self._creating_page_requests = max(0, self._creating_page_requests - 1)
-        tid = (res or {}).get("targetId")
-        if not tid:
-            raise RuntimeError("SB Target.createTarget returned no targetId")
-        self._attaching_page_ids.add(tid)
-        try:
+            tid = (res or {}).get("targetId")
+            if not tid:
+                raise RuntimeError("SB Target.createTarget returned no targetId")
+            # Keep the request guard up until our explicit attach completes.
+            # Target.targetCreated can arrive just after createTarget's
+            # response; letting the lifecycle listener attach the same target
+            # creates two SBPage objects for one renderer.  The old session
+            # page then sees the duplicate, "switches" to it and closes the
+            # old page — which is the same target — leaving input aimed at a
+            # dead window id.
+            self._attaching_page_ids.add(tid)
             page = await self._browser._attach_page(tid, self)
         finally:
-            self._attaching_page_ids.discard(tid)
+            if tid:
+                self._attaching_page_ids.discard(tid)
+            self._creating_page_requests = max(0, self._creating_page_requests - 1)
+        if page is None:
+            raise RuntimeError("SB target attach returned no page")
         if self._startup_page_ids:
             # Our target exists now — close the pre-existing page targets and
             # bring ours to the foreground.  Best-effort: never fatal.
@@ -1767,7 +1795,30 @@ class SBHandle:
         # action on the same worker that created the Driver; using a second
         # executor worker can make an otherwise valid action target a stale
         # WebDriver session or the wrong tab.
+        # Native WebDriver input is reliable but expensive: every W3C action
+        # otherwise asks ChromeDriver for its window list and current window.
+        # Cache the target that was just validated, and back off quickly when
+        # Chrome says that target no longer exists.  A stale/destroyed tab must
+        # never put hundreds of failing ChromeDriver round-trips in front of
+        # the CDP input fallback.
         self._target_window_handles: Dict[str, str] = {}
+        self._current_native_target_id: Optional[str] = None
+        self._native_target_validated_at: float = 0.0
+        self._native_target_retry_after: Dict[str, float] = {}
+
+    def invalidate_target(self, target_id: Optional[str]) -> None:
+        """Forget a CDP target after Chrome reports that it was destroyed."""
+        if not target_id:
+            return
+        handles = getattr(self, "_target_window_handles", None)
+        if handles is not None:
+            handles.pop(target_id, None)
+        retry_after = getattr(self, "_native_target_retry_after", None)
+        if retry_after is not None:
+            retry_after.pop(target_id, None)
+        if getattr(self, "_current_native_target_id", None) == target_id:
+            self._current_native_target_id = None
+            self._native_target_validated_at = 0.0
 
     # ---- sync side (runs inside the executor thread) ----
 
@@ -1923,12 +1974,39 @@ class SBHandle:
         drv = self.driver
         if drv is None:
             return False
+        now = time.monotonic()
+        if not hasattr(self, "_target_window_handles"):
+            self._target_window_handles = {}
+        retry_map = getattr(self, "_native_target_retry_after", None)
+        if retry_map is None:
+            retry_map = self._native_target_retry_after = {}
+        retry_after = retry_map.get(target_id, 0.0)
+        if retry_after > now:
+            return False
+        if retry_after:
+            retry_map.pop(target_id, None)
+
+        # Hot path: a pointer move must not perform two ChromeDriver HTTP
+        # round-trips just to rediscover the tab that was used for the previous
+        # move.  The short lease is long enough to cover a gesture; a failure
+        # in the action below clears it immediately.
+        if (target_id == getattr(self, "_current_native_target_id", None)
+                and self._target_window_handles.get(target_id)
+                and (now - getattr(self, "_native_target_validated_at", 0.0)) < 0.75):
+            return True
+
         try:
             handles = list(drv.window_handles or [])
         except Exception as exc:
-            logger.warning("[SB][W3C-INPUT] cannot read window handles: %s", exc)
+            self._native_target_retry_after[target_id] = now + 0.5
+            throttled(
+                logger, "sb-w3c-handles-" + str(target_id),
+                "[SB][W3C-INPUT] cannot read window handles: %s", exc,
+                every=5.0,
+            )
             return False
         if not handles:
+            self._native_target_retry_after[target_id] = now + 0.5
             return False
 
         known = self._target_window_handles.get(target_id)
@@ -1947,9 +2025,11 @@ class SBHandle:
         if chosen is None and len(handles) == 1:
             chosen = handles[0]
         if chosen is None:
-            logger.warning(
+            self._native_target_retry_after[target_id] = now + 0.5
+            throttled(
+                logger, "sb-w3c-unmapped-" + str(target_id),
                 "[SB][W3C-INPUT] target %s is not represented by driver handles %s",
-                target_id, handles,
+                target_id, handles, every=5.0,
             )
             return False
         try:
@@ -1957,9 +2037,24 @@ class SBHandle:
             if current != chosen:
                 drv.switch_to.window(chosen)
             self._target_window_handles[target_id] = chosen
+            self._current_native_target_id = target_id
+            self._native_target_validated_at = now
+            self._native_target_retry_after.pop(target_id, None)
             return True
         except Exception as exc:
-            logger.warning("[SB][W3C-INPUT] switch to target %s failed: %s", target_id, exc)
+            self._target_window_handles.pop(target_id, None)
+            if self._current_native_target_id == target_id:
+                self._current_native_target_id = None
+                self._native_target_validated_at = 0.0
+            # ``no such window: target window already closed`` is permanent
+            # for this target id.  Do not pay (and log) the same failed
+            # ChromeDriver switch for every pointer sample.
+            self._native_target_retry_after[target_id] = now + 1.0
+            throttled(
+                logger, "sb-w3c-switch-" + str(target_id),
+                "[SB][W3C-INPUT] switch to target %s failed: %s", target_id, exc,
+                every=5.0,
+            )
             return False
 
     @staticmethod
@@ -2014,14 +2109,24 @@ class SBHandle:
             # SeleniumBase versions that do not expose execute publicly.
             executor = getattr(drv, "execute", None)
             if executor is not None:
-                return self._action_ok(executor("actions", payload))
-            cmd = getattr(drv, "command_executor", None)
-            raw = getattr(cmd, "execute", None) if cmd is not None else None
-            if raw is None:
-                return False
-            return self._action_ok(raw("actions", payload))
+                ok = self._action_ok(executor("actions", payload))
+            else:
+                cmd = getattr(drv, "command_executor", None)
+                raw = getattr(cmd, "execute", None) if cmd is not None else None
+                if raw is None:
+                    self._native_target_validated_at = 0.0
+                    return False
+                ok = self._action_ok(raw("actions", payload))
+            if not ok:
+                self._native_target_validated_at = 0.0
+            return ok
         except Exception as exc:
-            logger.warning("[SB][W3C-INPUT] actions command failed: %s", exc)
+            self._native_target_validated_at = 0.0
+            throttled(
+                logger, "sb-w3c-actions",
+                "[SB][W3C-INPUT] actions command failed: %s", exc,
+                every=5.0,
+            )
             return False
 
     def _native_pointer_action_sync(self, target_id: str, action: str,
@@ -2078,7 +2183,11 @@ class SBHandle:
             active.send_keys(text)
             return True
         except Exception as exc:
-            logger.warning("[SB][W3C-INPUT] active element text failed: %s", exc)
+            throttled(
+                logger, "sb-w3c-active-text",
+                "[SB][W3C-INPUT] active element text failed: %s", exc,
+                every=5.0,
+            )
             return False
 
     def _native_focus_selector_sync(self, target_id: str, selector: str) -> bool:
@@ -2171,7 +2280,11 @@ class SBHandle:
                 self._ex, self._native_pointer_action_sync, target_id, action,
                 float(x), float(y), button, float(delta_x), float(delta_y)), 10)
         except Exception as exc:
-            logger.warning("[SB][W3C-INPUT] native pointer wrapper failed: %s", exc)
+            throttled(
+                logger, "sb-w3c-pointer-wrapper",
+                "[SB][W3C-INPUT] native pointer wrapper failed: %s", exc,
+                every=5.0,
+            )
             return False
 
     async def native_key_action(self, target_id: str, action: str, key: str) -> bool:
@@ -2182,7 +2295,11 @@ class SBHandle:
             return await asyncio.wait_for(loop.run_in_executor(
                 self._ex, self._native_key_action_sync, target_id, action, key), 10)
         except Exception as exc:
-            logger.warning("[SB][W3C-INPUT] native key wrapper failed: %s", exc)
+            throttled(
+                logger, "sb-w3c-key-wrapper",
+                "[SB][W3C-INPUT] native key wrapper failed: %s", exc,
+                every=5.0,
+            )
             return False
 
     async def native_insert_text(self, target_id: str, text: str) -> bool:
@@ -2193,7 +2310,11 @@ class SBHandle:
             return await asyncio.wait_for(loop.run_in_executor(
                 self._ex, self._native_insert_text_sync, target_id, text), 10)
         except Exception as exc:
-            logger.warning("[SB][W3C-INPUT] native text wrapper failed: %s", exc)
+            throttled(
+                logger, "sb-w3c-text-wrapper",
+                "[SB][W3C-INPUT] native text wrapper failed: %s", exc,
+                every=5.0,
+            )
             return False
 
     async def native_focus_selector(self, target_id: str, selector: str) -> bool:
@@ -2204,7 +2325,11 @@ class SBHandle:
             return await asyncio.wait_for(loop.run_in_executor(
                 self._ex, self._native_focus_selector_sync, target_id, selector), 10)
         except Exception as exc:
-            logger.warning("[SB][W3C-INPUT] native focus wrapper failed: %s", exc)
+            throttled(
+                logger, "sb-w3c-focus-wrapper",
+                "[SB][W3C-INPUT] native focus wrapper failed: %s", exc,
+                every=5.0,
+            )
             return False
 
     async def native_click_selector(self, target_id: str, selector: str) -> bool:
@@ -2215,7 +2340,11 @@ class SBHandle:
             return await asyncio.wait_for(loop.run_in_executor(
                 self._ex, self._native_click_selector_sync, target_id, selector), 10)
         except Exception as exc:
-            logger.warning("[SB][W3C-CLICK] native click wrapper failed: %s", exc)
+            throttled(
+                logger, "sb-w3c-click-wrapper",
+                "[SB][W3C-CLICK] native click wrapper failed: %s", exc,
+                every=5.0,
+            )
             return False
 
     def _quit_sync(self) -> None:
@@ -2564,6 +2693,10 @@ async def _launch_stack(profile_dir: Optional[str], viewport: Dict[str, Any],
 
     def _target_destroyed(params: dict) -> None:
         tid = (params or {}).get("targetId")
+        try:
+            handle.invalidate_target(tid)
+        except Exception:
+            pass
         for page in list(ctx.pages):
             if page is not None and page._target_id == tid:
                 page._mark_closed()
