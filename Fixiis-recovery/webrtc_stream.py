@@ -38,17 +38,24 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
+# Optional native imaging/WebRTC dependencies must never prevent the session
+# module from loading. A common Windows failure is OpenCV 4.9 (built against
+# NumPy 1.x) raising ``AttributeError: _ARRAY_API not found`` when imported
+# under NumPy 2.x. That is not an ImportError, but the correct response is
+# still to disable cv2 and continue with the PIL/WebRTC or SSCF fallback.
 try:
     import cv2  # noqa: F401
     CV2_AVAILABLE = True
-except ImportError:
+except Exception as e:
     CV2_AVAILABLE = False
+    logger.warning("OpenCV unavailable (%s); using PIL image decoding", e)
 
 try:
     from PIL import Image  # noqa: F401
     PIL_AVAILABLE = True
-except ImportError:
+except Exception as e:
     PIL_AVAILABLE = False
+    logger.warning("Pillow unavailable (%s); CDP image fallback disabled", e)
 
 # aiortc is the WebRTC implementation we use.
 try:
@@ -62,11 +69,21 @@ try:
     )
     from av import VideoFrame
     AIORTC_AVAILABLE = True
-except ImportError as e:
+except Exception as e:
     AIORTC_AVAILABLE = False
+    # These names are only referenced after an AIORTC_AVAILABLE guard.
+    RTCConfiguration = RTCIceServer = RTCPeerConnection = None  # type: ignore[assignment]
+    RTCRtpSender = RTCSessionDescription = None  # type: ignore[assignment]
     VideoStreamTrack = object  # type: ignore[misc,assignment]
     VideoFrame = None  # type: ignore[assignment]
-    logger.warning(f"aiortc/av not available: {e}. Falling back to binary CDP screencast.")
+    logger.warning("aiortc/av not available (%s); using SSCF WebSocket frames", e)
+
+# A WebRTC track still needs a JPEG/PNG decoder. If the native OpenCV wheel
+# is broken and Pillow is not installed, advertise WebSocket SSCF fallback
+# instead of accepting a WebRTC session that can only emit blank frames.
+if AIORTC_AVAILABLE and not (CV2_AVAILABLE or PIL_AVAILABLE):
+    AIORTC_AVAILABLE = False
+    logger.warning("No usable image decoder; using SSCF WebSocket frames")
 
 
 def _configure_aiortc_high_bitrate() -> None:

@@ -34,7 +34,10 @@ psutil==5.9.8
 aiortc==1.9.0
 
 # Video Processing (for hardware encoding)
-opencv-python-headless==4.9.0.80
+# OpenCV 4.9.x wheels were built against the NumPy 1.x ABI and crash with
+# ``AttributeError: _ARRAY_API not found`` when NumPy 2.x is installed.
+# OpenCV 4.10+ is the first release line with NumPy 2.x-compatible wheels.
+opencv-python-headless==4.10.0.84
 numpy==2.0.0
 
 # Async Libraries

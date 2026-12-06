@@ -276,4 +276,42 @@ if AIORTC_AVAILABLE and Image is not None:
 
     asyncio.run(_roundtrip())
 
+# 9. A broken native wheel must not kill the WebSocket import ---------------
+import os as _os
+import subprocess as _subprocess
+import sys as _sys
+import tempfile as _tempfile
+
+_req = source("requirements.txt")
+ok("opencv-python-headless==4.10.0.84" in _req and "numpy==2.0.0" in _req,
+   "requirements pair NumPy 2.x with a NumPy-2-compatible OpenCV wheel")
+with _tempfile.TemporaryDirectory() as _tmp:
+    Path(_tmp, "cv2.py").write_text(
+        'raise AttributeError("_ARRAY_API not found")\n', encoding="utf-8",
+    )
+    _env = dict(_os.environ)
+    _env["PYTHONPATH"] = _tmp + _os.pathsep + str(ROOT) + _os.pathsep + _env.get("PYTHONPATH", "")
+    _probe = _subprocess.run(
+        [_sys.executable, "-c",
+         "import webrtc_stream, session, session_manager; "
+         "assert webrtc_stream.CV2_AVAILABLE is False; "
+         "print('optional OpenCV failure is non-fatal')"],
+        cwd=str(ROOT), env=_env, capture_output=True, text=True, timeout=30,
+    )
+    ok(_probe.returncode == 0,
+       "NumPy/OpenCV ABI errors do not crash session import: " + _probe.stderr[-500:])
+    Path(_tmp, "PIL.py").write_text(
+        'raise ImportError("Pillow unavailable")\n', encoding="utf-8",
+    )
+    _probe = _subprocess.run(
+        [_sys.executable, "-c",
+         "import webrtc_stream; "
+         "assert webrtc_stream.CV2_AVAILABLE is False; "
+         "assert webrtc_stream.AIORTC_AVAILABLE is False; "
+         "print('decoderless WebRTC falls back to SSCF')"],
+        cwd=str(ROOT), env=_env, capture_output=True, text=True, timeout=30,
+    )
+    ok(_probe.returncode == 0,
+       "WebRTC is not advertised without a usable image decoder: " + _probe.stderr[-500:])
+
 print(f"super-sampled stream: {CHECKS} checks passed")
