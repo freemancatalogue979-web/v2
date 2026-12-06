@@ -2610,11 +2610,10 @@ class DirectChromeLauncher:
             "--remote-debugging-address=127.0.0.1",
             f"--user-data-dir={profile_dir}",
         ]
-        # RENDER SCALE: the surface rasterises at CSS x DPR. Without this
-        # flag a headed/Xvfb Chrome renders a 1x surface and the screencast
-        # (which Chrome never upscales) can only ever be soft.
-        if abs(float(device_scale_factor) - 1.0) > 1e-6:
-            args.append("--force-device-scale-factor=" + ("%g" % float(device_scale_factor)))
+        # RENDER SCALE: the surface rasterises at CSS x client DPR.  Always
+        # pass the flag, including 1.0: on a 125%-scaled Windows host Chrome
+        # would otherwise inherit the host's DPR instead of the client's.
+        args.append("--force-device-scale-factor=" + ("%g" % float(device_scale_factor)))
 
         if not is_headless_effective:
             # A normal browser window (a real user's browser window).
@@ -3095,14 +3094,15 @@ class BrowserManager:
             # media queries are unaffected) but the surface renders at
             # CSS x DPR, so screencast frames and screenshots carry real
             # pixels instead of being upscaled - and blurred - by the panel.
-            device_scale_factor = _stream_dpr()
-            if pixel_ratio or is_mobile:
-                device_scale_factor = float(_supersample_scale(
-                    pixel_ratio=pixel_ratio,
-                    is_mobile=is_mobile,
-                    css_width=viewport_width,
-                    css_height=viewport_height,
-                ))
+            # The client's CSS viewport and devicePixelRatio are authoritative:
+            # layout stays in CSS pixels while the compositor surface uses the
+            # same DPR as the user's real browser.
+            device_scale_factor = float(_supersample_scale(
+                pixel_ratio=pixel_ratio,
+                is_mobile=is_mobile,
+                css_width=viewport_width,
+                css_height=viewport_height,
+            ))
             logger.debug(
                 f"Render scale: Layout={viewport_width}x{viewport_height} CSS, "
                 f"surface={int(viewport_width * device_scale_factor)}x"
@@ -3533,14 +3533,14 @@ class BrowserManager:
                 # media queries are unaffected) but the surface renders at
                 # CSS x DPR, so frames and screenshots carry real pixels
                 # instead of being upscaled - and blurred - by the panel.
-                device_scale_factor = _stream_dpr()
-                if pixel_ratio or is_mobile:
-                    device_scale_factor = float(_supersample_scale(
-                        pixel_ratio=pixel_ratio,
-                        is_mobile=is_mobile,
-                        css_width=viewport_width,
-                        css_height=viewport_height,
-                    ))
+                # The client's CSS viewport and devicePixelRatio are
+                # authoritative; never rasterise at the server's old guess.
+                device_scale_factor = float(_supersample_scale(
+                    pixel_ratio=pixel_ratio,
+                    is_mobile=is_mobile,
+                    css_width=viewport_width,
+                    css_height=viewport_height,
+                ))
                 logger.debug(
                     f"Render scale: Layout={viewport_width}x{viewport_height} CSS, "
                     f"surface={int(viewport_width * device_scale_factor)}x"
@@ -3571,12 +3571,13 @@ class BrowserManager:
                         else 'auto',
                     visible_window=False,
                 )
-                # CRITICAL SUPER-SAMPLE FIX: Chrome's compositor surface scale
-                # is fixed at browser launch. Emulation.setDeviceMetricsOverride
-                # alone leaves Page.startScreencast at 1x! Pass the integer
-                # --force-device-scale-factor flag so screencast frames emit at
-                # true Nx resolution.
-                browser_args.append(f"--force-device-scale-factor={max(1, int(round(device_scale_factor)))}")
+                # Chrome's compositor surface scale is fixed at browser
+                # launch. Emulation.setDeviceMetricsOverride alone leaves
+                # Page.startScreencast at the launch scale, so pass the
+                # client's DPR (including fractional Windows scaling).
+                browser_args.append(
+                    "--force-device-scale-factor=" + ("%g" % float(device_scale_factor))
+                )
                 if is_mobile:
                     browser_args.append("--hide-scrollbars")
                 if not is_headless:
@@ -3584,7 +3585,9 @@ class BrowserManager:
                     # screencast captures the viewport regardless, so no
                     # kiosk is needed for capture fidelity - and kiosk is a
                     # bot tell (no window frame, outerWidth == innerWidth).
-                    browser_args.append(f'--window-size={viewport_width},{viewport_height}')
+                    browser_args.append(
+                        f'--window-size={viewport_width},{viewport_height + WINDOW_CHROME_HEIGHT}'
+                    )
                     browser_args.append('--window-position=0,0')
                 
                 # FIX 3: Use System Chrome instead of Playwright Chromium
@@ -3731,7 +3734,7 @@ class BrowserManager:
                 # Debug: Log launch parameters
                 logger.debug(f"Launching Playwright browser with:")
                 logger.debug(f"  - headless: {is_headless}")
-                logger.debug(f"  - viewport: {viewport_width}x{viewport_height} CSS px, device_scale_factor={_stream_dpr()}")
+                logger.debug(f"  - viewport: {viewport_width}x{viewport_height} CSS px, device_scale_factor={device_scale_factor}")
                 logger.debug(f"  - is_mobile: {is_mobile}")
                 logger.debug(f"  - user_data_dir: {profile_dir}")
                 logger.debug(f"  - chrome_executable: {chrome_executable}")
@@ -4198,15 +4201,13 @@ class BrowserManager:
             )
             mobile_has_touch = device_config.get('has_touch', True)
 
-            # Use the mobile device's logical (CSS) viewport as the streaming
-            # viewport. The previous code multiplied this by mobile_dsf * 0.70
-            # to shrink the capture window for FPS; the layout now keeps the
-            # device's exact CSS dimensions (the render scale handles
-            # sharpness) so client and server agree on the layout grid.
+            # The client's CSS viewport is authoritative. Device presets
+            # supply UA/touch identity only; forcing a preset viewport here
+            # would make Chrome render at the wrong size and aspect ratio.
             mobile_viewport_width = mobile_viewport.get('width', 393)
             mobile_viewport_height = mobile_viewport.get('height', 851)
-            viewport_width = mobile_viewport_width
-            viewport_height = mobile_viewport_height
+            viewport_width = logical_width
+            viewport_height = logical_height
 
             # Use mobile user agent from device configuration
             final_user_agent = mobile_ua
@@ -4232,14 +4233,15 @@ class BrowserManager:
             # media queries are unaffected) but the surface renders at
             # CSS x DPR, so screencast frames and screenshots carry real
             # pixels instead of being upscaled - and blurred - by the panel.
-            device_scale_factor = _stream_dpr()
-            if pixel_ratio or is_mobile:
-                device_scale_factor = float(_supersample_scale(
-                    pixel_ratio=pixel_ratio,
-                    is_mobile=is_mobile,
-                    css_width=viewport_width,
-                    css_height=viewport_height,
-                ))
+            # The client's CSS viewport and devicePixelRatio are authoritative:
+            # layout stays in CSS pixels while the compositor surface uses the
+            # same DPR as the user's real browser.
+            device_scale_factor = float(_supersample_scale(
+                pixel_ratio=pixel_ratio,
+                is_mobile=is_mobile,
+                css_width=viewport_width,
+                css_height=viewport_height,
+            ))
             logger.debug(
                 f"Render scale: Layout={viewport_width}x{viewport_height} CSS, "
                 f"surface={int(viewport_width * device_scale_factor)}x"
@@ -4259,7 +4261,9 @@ class BrowserManager:
                     else 'auto',
                 visible_window=False,
             )
-            browser_args.append(f"--force-device-scale-factor={max(1, int(round(device_scale_factor)))}")
+            browser_args.append(
+                "--force-device-scale-factor=" + ("%g" % float(device_scale_factor))
+            )
             if is_mobile:
                 browser_args.append("--hide-scrollbars")
             
@@ -4277,7 +4281,7 @@ class BrowserManager:
             
             # Log configuration
             logger.debug(f"Launching STEALTH browser with MOBILE DEVICE EMULATION:")
-            logger.debug(f"  viewport: {viewport_width}x{viewport_height} CSS px, device_scale_factor={_stream_dpr()}")
+            logger.debug(f"  viewport: {viewport_width}x{viewport_height} CSS px, device_scale_factor={device_scale_factor}")
             logger.debug(f"  mode: MOBILE ({mobile_device})")
             logger.debug(f"  PLAYWRIGHT mobile emulation: ENABLED")
             logger.debug(f"  JavaScript stealth: APPLYING mobile stealth evasion")

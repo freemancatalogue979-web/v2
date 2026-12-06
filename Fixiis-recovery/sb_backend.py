@@ -1773,7 +1773,7 @@ class SBHandle:
         self.proxy_url = proxy_url
         self.mobile = mobile
         self.pixel_ratio = pixel_ratio
-        self.scale: int = _supersample_scale(
+        self.scale: float = _supersample_scale(
             pixel_ratio=pixel_ratio,
             is_mobile=mobile,
             css_width=int(self.viewport.get("width", 1280)),
@@ -1861,15 +1861,16 @@ class SBHandle:
         # that flag for its own channel and conflicts break UC's attach.
         # Chrome's actual port is read from DevToolsActivePort in the profile
         # (deterministic), with probed fallbacks.
-        # Chrome's compositor surface scale is fixed at launch and MUST be an
-        # integer >= 1 so Page.startScreencast emits true Nx super-sampled
-        # frames (e.g. 390x844 CSS -> 1170x2532 at scale=3 on phones).
-        _scale = int(self.scale) if getattr(self, "scale", 0) else max(1, int(round(_stream_dpr())))
+        # Chrome's compositor surface scale is fixed at launch.  Match the
+        # client's own DPR (fractional Windows display scaling included) while
+        # the layout viewport stays in CSS pixels.
+        _scale = (float(self.scale) if getattr(self, "scale", 0)
+                  else float(_stream_dpr()))
         args = [
             "--remote-allow-origins=*",
             # Same scale the emulation below uses: a browser forced to 1x
             # while the page is told Nx renders a 1x screencast surface.
-            "--force-device-scale-factor=" + ("%d" % _scale),
+            "--force-device-scale-factor=" + ("%g" % _scale),
             "--disable-background-timer-throttling",
             "--disable-backgrounding-occluded-windows",
             "--disable-renderer-backgrounding",
@@ -1888,14 +1889,22 @@ class SBHandle:
         proxy = (self.proxy_url or "").strip() or None
         if proxy and "://" in proxy:
             proxy = proxy.split("://", 1)[1]   # SB wants host:port / user:pass@host:port
+        # ``window_size`` is the OUTER window. Add browser chrome so the
+        # inner layout viewport remains exactly the client's CSS size (the
+        # same compensation the direct/Playwright launch paths apply).
+        _outer_w = max(320, int(self.viewport.get("width", 1280)))
+        _outer_h = max(480, int(self.viewport.get("height", 720)))
+        if not self.headless:
+            try:
+                from browser_manager import WINDOW_CHROME_HEIGHT as _chrome_h
+            except Exception:
+                _chrome_h = 157
+            _outer_h += int(_chrome_h)
         kwargs: Dict[str, Any] = {
             "uc": True,
             "headless": bool(self.headless),
             "chromium_arg": ",".join(args),
-            "window_size": "%d,%d" % (
-                max(320, int(self.viewport.get("width", 1280))),
-                max(480, int(self.viewport.get("height", 720))),
-            ),
+            "window_size": "%d,%d" % (_outer_w, _outer_h),
         }
         if _should_disable_sandbox():
             kwargs["no_sandbox"] = True

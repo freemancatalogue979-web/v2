@@ -515,29 +515,26 @@ def supersample_scale(
     css_width: int = 0,
     css_height: int = 0,
     max_surface_dim: int = 0,
-) -> int:
-    """Compute the integer Chrome compositor super-sample factor (1, 2, or 3).
+) -> float:
+    """Return the browser surface scale for the client's real DPR.
 
-    Chrome's ``Page.startScreencast`` emits frames at the compositor surface
-    resolution, which is fixed at browser launch via
-    ``--force-device-scale-factor=N`` where ``N`` MUST be an integer >= 1:
+    The layout viewport is always the client's CSS-pixel size.  Chrome's
+    compositor surface is then rasterised at ``CSS x client DPR`` so the
+    browser opens/resizes exactly like the user's own browser instead of
+    treating physical device pixels as CSS pixels.
 
-      * Phones (``is_mobile=True`` or narrow CSS viewport): target ``3`` so
-        3x phones (e.g. 390x844 -> 1170x2532) land 1:1 on the device pixel
-        grid with zero resampling, and 2x-2.75x phones get true 3x SSAA.
-      * Desktops / tablets: target ``max(2, ceil(pixel_ratio))`` (capped at 3)
-        so both Retina and 1x displays receive super-sampled frames.
-      * Steps down only when ``max(css_width, css_height) * scale`` would
-        exceed ``max_surface_dim`` (default 3840, override via
-        ``SUPER_SAMPLE_MAX_DIM``).
+    ``is_mobile`` is accepted for backwards compatibility but must not force
+    a phone to 3x: a 1x/2x client should not pay for pixels it cannot show.
+    A surface cap remains as a safety valve for very large CSS viewports.
     """
     import math
 
     env_forced = (os.environ.get("SUPER_SAMPLE_SCALE") or "").strip()
     if env_forced:
         try:
-            forced = int(float(env_forced))
-            return max(1, min(3, forced))
+            forced = float(env_forced)
+            if math.isfinite(forced) and forced > 0:
+                return round(min(3.0, max(1.0, forced)), 3)
         except (TypeError, ValueError):
             pass
 
@@ -557,24 +554,20 @@ def supersample_scale(
     except (TypeError, ValueError):
         ch = 0
 
-    mobile_like = bool(is_mobile) or (0 < cw < 768)
-    if mobile_like:
-        target = 3
-    else:
-        try:
-            dpr = float(pixel_ratio) if pixel_ratio is not None else stream_dpr()
-        except (TypeError, ValueError):
-            dpr = stream_dpr()
-        if dpr != dpr or dpr <= 0 or dpr == float("inf"):
-            dpr = stream_dpr()
-        target = max(2, min(3, int(math.ceil(dpr - 1e-6))))
+    # A valid client DPR is authoritative.  Missing/broken values fall back
+    # to 1x (a CSS pixel is always a usable surface pixel) rather than the
+    # old server-side 2x/3x guess.
+    target = clamp_dpr(pixel_ratio, 1.0)
 
     largest_css = max(cw, ch)
     if largest_css > 0:
-        while target > 1 and (largest_css * target) > max_surface_dim:
-            target -= 1
+        # Keep unusually large viewports bounded without ever going below
+        # 1 CSS px = 1 surface px.  Quarter-DPR steps avoid needless quality
+        # loss while retaining the old 4K-safety behaviour.
+        while target > 1.0 and (largest_css * target) > max_surface_dim:
+            target = max(1.0, round(target - 0.25, 3))
 
-    return max(1, min(3, int(target)))
+    return float(max(1.0, min(3.0, target)))
 
 
 # Paths

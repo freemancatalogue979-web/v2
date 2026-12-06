@@ -4,15 +4,16 @@ Streams Chrome's compositor output at true Nx super-sampled resolution
 (e.g. 3x on phones: 390x844 CSS -> 1170x2532 px; 2x-3x on desktop) over a
 high-bitrate WebRTC video track, fitting every viewer's device pixel grid.
 
-Key design (aligned with supersample-chrome-cdp):
-- Compositor surface: Chrome launched with integer --force-device-scale-factor=N
+Key design:
+- Client-sized surface: Chrome opens at the client's CSS-pixel viewport with
+  its own devicePixelRatio (fractional Windows display scaling included),
   paired with Emulation.setDeviceMetricsOverride(width=cssW, height=cssH,
-  deviceScaleFactor=N, mobile=..., screenWidth=cssW, screenHeight=cssH).
+  deviceScaleFactor=dpr, mobile=..., screenWidth=cssW, screenHeight=cssH).
 - Frame capture: CDP Page.startScreencast WITHOUT maxWidth/maxHeight so Chrome
-  emits native (cssW * N) x (cssH * N) frames without compositor downscaling.
-- Static-page seed: Page.captureScreenshot(clip={..., scale: N}) guarantees an
-  immediate crisp Nx frame even before the page animates, and the watchdog
-  never reloads static pages.
+  emits native (cssW * dpr) x (cssH * dpr) frames without compositor downscaling.
+- Static-page seed: Page.captureScreenshot(clip={..., scale: dpr}) guarantees an
+  immediate crisp frame even before the page animates, and the watchdog never
+  reloads static pages.
 - Frame transport: High-bitrate WebRTC video track (VP8 preferred to avoid
   H.264 Level 3.1 portrait resolution caps on 3x phones, even-dimension YUV420p
   padding), with instant pre-WebRTC / fallback binary frame delivery ('SSCF').
@@ -170,13 +171,15 @@ def _probe_image_dimensions(data: bytes) -> Tuple[int, int]:
     return 0, 0
 
 
-def pack_sscf_frame(frame_bytes: bytes, px_w: int, px_h: int, fmt: str = "jpeg", scale: int = 2) -> bytes:
+def pack_sscf_frame(frame_bytes: bytes, px_w: int, px_h: int, fmt: str = "jpeg", scale: float = 2) -> bytes:
     """Pack a super-sampled CDP frame with a 12-byte self-describing header."""
     fmt_lower = (fmt or "jpeg").lower()
     fmt_code = 1 if fmt_lower == "png" else (2 if fmt_lower == "webp" else 0)
-    w16 = max(0, min(65535, int(px_w or 0)))
-    h16 = max(0, min(65535, int(px_h or 0)))
-    sc8 = max(1, min(16, int(scale or 1)))
+    w16 = max(0, min(65535, int(round(px_w or 0))))
+    h16 = max(0, min(65535, int(round(px_h or 0))))
+    # The wire header keeps a byte-sized scale for legacy fallback clients;
+    # physical width/height above are authoritative for fractional DPRs.
+    sc8 = max(1, min(16, int(round(scale or 1))))
     header = struct.pack(">4sHHBBBB", SSCF_MAGIC, w16, h16, fmt_code, sc8, 0, 0)
     return header + frame_bytes
 
@@ -296,8 +299,8 @@ class WebRTCConfig:
     css_width: int = 0
     css_height: int = 0
 
-    # Integer Chrome compositor scale factor (1, 2, or 3)
-    scale: int = 2
+    # Client devicePixelRatio (1.0-3.0, fractional values allowed)
+    scale: float = 2.0
     is_mobile: bool = False
 
     # Surface capture dimensions (css_width * scale, css_height * scale)
@@ -536,7 +539,13 @@ class WebRTCStreamer:
         if isinstance(config, dict):
             config = _normalize_webrtc_config_dict(config)
         self.config = config or WebRTCConfig()
-        self.config.scale = max(1, min(3, int(self.config.scale or 2)))
+        try:
+            configured_scale = float(self.config.scale or 1)
+        except (TypeError, ValueError):
+            configured_scale = 1.0
+        if configured_scale != configured_scale or configured_scale <= 0:
+            configured_scale = 1.0
+        self.config.scale = max(1.0, min(3.0, configured_scale))
 
         if self.config.css_width <= 0 and self.config.capture_width > 0:
             self.config.css_width = max(1, int(round(self.config.capture_width / self.config.scale)))
@@ -618,8 +627,8 @@ class WebRTCStreamer:
                 self.config.css_width = 1280
                 self.config.css_height = 720
             if self.config.capture_width <= 0 or self.config.capture_height <= 0:
-                self.config.capture_width = self.config.css_width * self.config.scale
-                self.config.capture_height = self.config.css_height * self.config.scale
+                self.config.capture_width = int(round(self.config.css_width * self.config.scale))
+                self.config.capture_height = int(round(self.config.css_height * self.config.scale))
 
             # Start instant pre-WebRTC / fallback binary sender task
             self._ws_fallback_task = asyncio.create_task(self._ws_fallback_loop())
@@ -761,8 +770,8 @@ class WebRTCStreamer:
             self._pc = pc
             self._stats["webrtc_state"] = "connecting"
 
-            fallback_w = max(2, int(self.config.capture_width or (self.config.css_width * self.config.scale) or 1280))
-            fallback_h = max(2, int(self.config.capture_height or (self.config.css_height * self.config.scale) or 720))
+            fallback_w = max(2, int(round(self.config.capture_width or (self.config.css_width * self.config.scale) or 1280)))
+            fallback_h = max(2, int(round(self.config.capture_height or (self.config.css_height * self.config.scale) or 720)))
 
             self._video_track = CDPVideoTrack(
                 frame_queue=self._frame_queue,
@@ -857,12 +866,12 @@ class WebRTCStreamer:
     # ------------------------------------------------------------------ #
 
     async def _apply_cdp_emulation(self) -> None:
-        """Pin exact CSS viewport + integer super-sample deviceScaleFactor on CDP."""
+        """Pin the client's CSS viewport and its own DPR on CDP."""
         if not self._cdp_client or self.config.css_width <= 0 or self.config.css_height <= 0:
             return
         w = max(1, int(self.config.css_width))
         h = max(1, int(self.config.css_height))
-        scale = max(1, int(self.config.scale))
+        scale = float(self.config.scale)
         mobile = bool(self.config.is_mobile)
         orientation = "portraitPrimary" if (mobile and h >= w) else (
             "landscapePrimary" if w >= h else "portraitPrimary"
@@ -994,7 +1003,7 @@ class WebRTCStreamer:
                             "y": 0,
                             "width": float(self.config.css_width),
                             "height": float(self.config.css_height),
-                            "scale": float(max(1, int(self.config.scale))),
+                            "scale": float(self.config.scale),
                         }
                     res = await asyncio.wait_for(
                         self._cdp_client.send("Page.captureScreenshot", params),
@@ -1097,8 +1106,8 @@ class WebRTCStreamer:
                         continue
                 px_w, px_h = dims
                 if px_w <= 0 or px_h <= 0:
-                    px_w = self.config.capture_width or (self.config.css_width * self.config.scale)
-                    px_h = self.config.capture_height or (self.config.css_height * self.config.scale)
+                    px_w = int(round(self.config.capture_width or (self.config.css_width * self.config.scale)))
+                    px_h = int(round(self.config.capture_height or (self.config.css_height * self.config.scale)))
                 packet = pack_sscf_frame(frame_bytes, px_w, px_h, fmt=fmt, scale=self.config.scale)
                 await ws.send_bytes(packet)
                 last_sent = time.monotonic()
@@ -1118,8 +1127,8 @@ class WebRTCStreamer:
             self.config.capture_width, self.config.capture_height = dims
         elif self._latest_frame_size == (0, 0):
             dims = (
-                self.config.capture_width or (self.config.css_width * self.config.scale),
-                self.config.capture_height or (self.config.css_height * self.config.scale),
+                int(round(self.config.capture_width or (self.config.css_width * self.config.scale))),
+                int(round(self.config.capture_height or (self.config.css_height * self.config.scale))),
             )
             self._latest_frame_size = dims
 
@@ -1316,13 +1325,17 @@ class WebRTCStreamer:
     # Dynamic Viewport Resize (orientation change / window resize)
     # ------------------------------------------------------------------ #
 
-    async def update_viewport(self, css_width: int, css_height: int, scale: Optional[int] = None):
-        """Update logical CSS viewport, re-apply super-sampled CDP metrics, and
-        restart Page.startScreencast WITHOUT maxWidth/maxHeight."""
+    async def update_viewport(self, css_width: int, css_height: int, scale: Optional[float] = None):
+        """Update logical CSS viewport, re-apply the client DPR, and restart
+        Page.startScreencast WITHOUT maxWidth/maxHeight."""
         if css_width <= 0 or css_height <= 0:
             return
 
-        new_scale = max(1, min(3, int(scale if scale is not None else self.config.scale)))
+        try:
+            requested_scale = float(scale if scale is not None else self.config.scale)
+        except (TypeError, ValueError):
+            requested_scale = float(self.config.scale or 1)
+        new_scale = max(1.0, min(3.0, requested_scale))
         if (
             abs(css_width - self.config.css_width) < 2
             and abs(css_height - self.config.css_height) < 2
@@ -1333,8 +1346,8 @@ class WebRTCStreamer:
         self.config.css_width = int(css_width)
         self.config.css_height = int(css_height)
         self.config.scale = new_scale
-        self.config.capture_width = self.config.css_width * self.config.scale
-        self.config.capture_height = self.config.css_height * self.config.scale
+        self.config.capture_width = int(round(self.config.css_width * self.config.scale))
+        self.config.capture_height = int(round(self.config.css_height * self.config.scale))
 
         if self._screencast_running and self._cdp_client:
             try:

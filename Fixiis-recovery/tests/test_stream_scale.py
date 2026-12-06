@@ -95,9 +95,15 @@ ok("device_scale_factor = 1.0" not in bm,
    "no launch path still pins device_scale_factor to 1.0")
 ok("'deviceScaleFactor': 1" not in bm and '"deviceScaleFactor": 1' not in bm,
    "no CDP metrics override still pins the scale to 1")
-ok(bm.count("device_scale_factor = _stream_dpr()") >= 3,
-   "all three launch paths (direct Chrome, persistent context, simple) use it "
-   "(found %d)" % bm.count("device_scale_factor = _stream_dpr()"))
+ok(bm.count("device_scale_factor = float(_supersample_scale(") >= 3,
+   "all three launch paths use the client DPR (found %d)"
+   % bm.count("device_scale_factor = float(_supersample_scale("))
+ok(bm.count("pixel_ratio=pixel_ratio,") >= 3,
+   "all three launch paths pass the client's own DPR into the scale")
+ok("max(1, int(round(device_scale_factor)))" not in bm,
+   "fractional client DPR is not rounded to an integer")
+ok("viewport_width = mobile_viewport_width" not in bm,
+   "device presets cannot replace the client's CSS viewport")
 ok(bm.count("'device_scale_factor': device_scale_factor") >= 2,
    "both Playwright context builders pass the scale they were given")
 ok("device_scale_factor=device_scale_factor" in bm,

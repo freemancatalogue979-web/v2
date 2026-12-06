@@ -480,8 +480,9 @@ class NeoStreamingSession:
                 for mobile_id in ['android', 'webos', 'iphone', 'ipad', 'ipod',
                                 'blackberry', 'iemobile', 'opera mini', 'opera mobi']))
 
-        # Integer Chrome compositor super-sample scale (3x on phones, 2x-3x on desktop)
-        self.supersample_scale: int = _supersample_scale(
+        # Client-DPR compositor scale: layout stays in CSS pixels, surface
+        # pixels are CSS x the client's own devicePixelRatio.
+        self.supersample_scale: float = _supersample_scale(
             pixel_ratio=self.pixel_ratio,
             is_mobile=self.is_mobile,
             css_width=int(self.viewport.get('width', 1920)),
@@ -665,7 +666,7 @@ class NeoStreamingSession:
                     _sb_browser = await launch_for_session(
                         self.session_id,
                         self.viewport,
-                        float(self.supersample_scale),
+                        float(self.pixel_ratio),
                         self.user_id,
                         self.user_agent,
                         self.is_mobile,
@@ -701,7 +702,7 @@ class NeoStreamingSession:
                 self.browser, self.context = await self.browser_manager.create_browser(
                     self.session_id,
                     self.viewport,
-                    float(self.supersample_scale),
+                    float(self.pixel_ratio),
                     self.user_id,
                     self.gpu_id,
                     self.user_agent,
@@ -723,14 +724,16 @@ class NeoStreamingSession:
                     await self.page.set_viewport_size({
                         'width': vp_w,
                         'height': vp_h,
-                        'deviceScaleFactor': int(self.supersample_scale),
+                        'deviceScaleFactor': float(self.supersample_scale),
                         'screenWidth': vp_w,
                         'screenHeight': vp_h,
                     })
                     logger.info(
-                        f"[STARTUP] Applied super-sampled viewport: {vp_w}x{vp_h} CSS "
-                        f"@ {self.supersample_scale}x -> {vp_w * self.supersample_scale}x"
-                        f"{vp_h * self.supersample_scale} (mobile={self.is_mobile})"
+                        f"[STARTUP] Applied client-sized viewport: {vp_w}x{vp_h} CSS "
+                        f"@ {self.supersample_scale:g}x DPR -> "
+                        f"{round(vp_w * self.supersample_scale)}x"
+                        f"{round(vp_h * self.supersample_scale)} surface px "
+                        f"(mobile={self.is_mobile})"
                     )
                 except Exception as e:
                     logger.warning(f"[STARTUP] Viewport resize failed: {e}")
@@ -743,6 +746,7 @@ class NeoStreamingSession:
             self.pages[page_id] = self.page
             self.active_page_id = page_id
             self._watch_page_close(page_id, self.page)
+            await self._log_browser_geometry("startup")
 
             # Set up popup/tab event listeners
             self._setup_page_listeners()
@@ -2034,15 +2038,15 @@ class NeoStreamingSession:
 
             css_width = max(1, int(self.viewport.get('width', 1920)))
             css_height = max(1, int(self.viewport.get('height', 1080)))
-            scale = max(1, int(getattr(self, 'supersample_scale', 0) or _supersample_scale(
+            scale = float(getattr(self, 'supersample_scale', 0) or _supersample_scale(
                 pixel_ratio=self.pixel_ratio,
                 is_mobile=self.is_mobile,
                 css_width=css_width,
                 css_height=css_height,
-            )))
+            ))
             self.supersample_scale = scale
-            surface_width = css_width * scale
-            surface_height = css_height * scale
+            surface_width = int(round(css_width * scale))
+            surface_height = int(round(css_height * scale))
             self._physical_viewport_width = css_width
             self._physical_viewport_height = css_height
             start_fps = self._initial_stream_fps(surface_width, surface_height)
@@ -2210,9 +2214,12 @@ class NeoStreamingSession:
         pixels = max(1, int(surface_width) * int(surface_height))
         if getattr(self, "is_mobile", False):
             sustainable = 30
-        elif pixels > 6_000_000:
+        elif pixels > 4_000_000:
             sustainable = 30
-        elif pixels > 3_000_000:
+        elif pixels > 1_500_000:
+            # 1920x1080 desktop VP8 is already a substantial software encode;
+            # 45 fps is visibly smooth without spending the first seconds of a
+            # session oscillating down from 60 fps.
             sustainable = 45
         else:
             sustainable = 60
@@ -2222,7 +2229,10 @@ class NeoStreamingSession:
         """Monitor measured WebRTC sender health and adjust FPS adaptively."""
         while self.is_active:
             try:
-                await asyncio.sleep(5.0)  # Check every 5 seconds
+                # Two-second sampling reacts to Windows encoder overload in
+                # ~4 s instead of leaving 10 s of visibly stalled video before
+                # the second consecutive drop can lower the rate.
+                await asyncio.sleep(2.0)
 
                 if self._streamer and self._streamer.is_active:
                     stats = self._streamer.get_stats()
@@ -2299,6 +2309,9 @@ class NeoStreamingSession:
                          f"decode={stats.get('webrtc_decode_ms', 0)}ms, "
                          f"frames={frames_total}, dropped={dropped_total} "
                          f"({drop_rate*100:.1f}% window), "
+                         f"css={stats.get('css_viewport', 'n/a')}, "
+                         f"dpr={stats.get('scale', 'n/a')}, "
+                         f"capture={stats.get('capture_resolution', 'n/a')}, "
                          f"webrtc_state={stats.get('webrtc_state', 'n/a')}")
 
             except asyncio.CancelledError:
@@ -3072,8 +3085,56 @@ class NeoStreamingSession:
         
         return False
 
+    async def _log_browser_geometry(self, reason: str = "resize") -> None:
+        """Log actual Chrome CSS viewport + DPR for deployment verification.
+
+        The client-reported values say what was requested. This is the
+        ground truth from the renderer, so a stale launch argument, a
+        physical-pixel/CSS mix-up, or a viewport override that did not stick
+        is visible without attaching a debugger.
+        """
+        page = self.get_active_page()
+        if page is None or not hasattr(page, "evaluate"):
+            return
+        try:
+            geometry = await asyncio.wait_for(page.evaluate(
+                """() => ({
+                    cssWidth: window.innerWidth,
+                    cssHeight: window.innerHeight,
+                    dpr: window.devicePixelRatio,
+                    screenWidth: (window.screen && window.screen.width) || 0,
+                    screenHeight: (window.screen && window.screen.height) || 0,
+                    outerWidth: window.outerWidth,
+                    outerHeight: window.outerHeight
+                })"""
+            ), timeout=1.5)
+            if not isinstance(geometry, dict):
+                return
+            signature = (
+                int(geometry.get("cssWidth") or 0),
+                int(geometry.get("cssHeight") or 0),
+                round(float(geometry.get("dpr") or 0), 3),
+            )
+            if signature == getattr(self, "_last_browser_geometry", None):
+                return
+            self._last_browser_geometry = signature
+            logger.info(
+                "[VIEWPORT] %s css=%sx%s dpr=%s surface=%sx%s "
+                "screen=%sx%s outer=%sx%s",
+                reason,
+                signature[0], signature[1], signature[2],
+                int(round(signature[0] * signature[2])),
+                int(round(signature[1] * signature[2])),
+                int(geometry.get("screenWidth") or 0),
+                int(geometry.get("screenHeight") or 0),
+                int(geometry.get("outerWidth") or 0),
+                int(geometry.get("outerHeight") or 0),
+            )
+        except Exception as exc:
+            logger.debug("[VIEWPORT] %s geometry probe failed: %s", reason, exc)
+
     async def handle_resize(self, new_viewport: Dict):
-        """Apply a client CSS-viewport resize to the super-sampled browser.
+        """Apply a client CSS-viewport + client-DPR resize to Chrome.
 
         The client always sends CSS pixels.  Chrome keeps the same logical
         viewport but rasterises its compositor surface at the integer
@@ -3089,7 +3150,7 @@ class NeoStreamingSession:
             self.viewport = {
                 'width': css_w,
                 'height': css_h,
-                'pixelRatio': float(new_viewport.get('pixelRatio', 1.0))
+                'pixelRatio': float(new_viewport.get('pixelRatio', self.pixel_ratio or 1.0))
             }
             self.pixel_ratio = self.viewport.get('pixelRatio', 1.0)
             try:
@@ -3100,17 +3161,20 @@ class NeoStreamingSession:
             except Exception:
                 pass
 
-            scale = max(1, int(self.supersample_scale or _supersample_scale(
+            # Recalculate for the resized CSS viewport and the client's
+            # current DPR. Reusing the launch scale kept Chrome at the old
+            # surface size after monitor/browser zoom changes.
+            scale = float(_supersample_scale(
                 pixel_ratio=self.pixel_ratio,
                 is_mobile=self.is_mobile,
                 css_width=css_w,
                 css_height=css_h,
-            )))
+            ))
             self.supersample_scale = scale
             size = {
                 'width': css_w,
                 'height': css_h,
-                'deviceScaleFactor': int(self.supersample_scale),
+                'deviceScaleFactor': float(self.supersample_scale),
                 'screenWidth': css_w,
                 'screenHeight': css_h,
             }
@@ -3158,6 +3222,7 @@ class NeoStreamingSession:
             # Tell the viewer the physical frame dimensions immediately;
             # without this a DPR-matched canvas keeps drawing at the old size.
             await self._send_stream_meta()
+            await self._log_browser_geometry("resize")
 
         except Exception as e:
             log_error(f"Error in handle_resize: {e}")
@@ -3188,8 +3253,10 @@ class NeoStreamingSession:
         """Return ``(css_w, css_h, scale, frame_w, frame_h)`` for stream messages."""
         css_w = max(1, int(self.viewport.get('width', 1920)))
         css_h = max(1, int(self.viewport.get('height', 1080)))
-        scale = max(1, int(getattr(self, 'supersample_scale', 1) or 1))
-        return css_w, css_h, scale, css_w * scale, css_h * scale
+        scale = float(getattr(self, 'supersample_scale', 1) or 1)
+        frame_w = max(1, int(round(css_w * scale)))
+        frame_h = max(1, int(round(css_h * scale)))
+        return css_w, css_h, scale, frame_w, frame_h
 
     def _stream_meta_payload(self) -> Dict:
         """Physical frame geometry advertised to the DPR-aware viewer."""

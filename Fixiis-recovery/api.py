@@ -12064,11 +12064,14 @@ async def websocket_endpoint(websocket: WebSocket):
                     await session.wake()
                 
                 elif msg_type == 'viewport':
-                    # Client sending viewport resize
+                    # Client sending viewport resize. Preserve the current
+                    # DPR when an older caller only sends width/height.
                     new_viewport = {
                         'width': message.get('width', 1920),
                         'height': message.get('height', 1080),
-                        'pixelRatio': message.get('pixelRatio', 1.0)
+                        'pixelRatio': message.get(
+                            'pixelRatio', getattr(session, 'pixel_ratio', 1.0)
+                        )
                     }
                     
                     if hasattr(session, 'handle_resize'):
