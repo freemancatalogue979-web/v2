@@ -20,9 +20,13 @@ Python and into the Chrome instance that already renders the remote page.
    presented FPS, frame-time p95/max, decode/drop counters, RTT, jitter,
    NACK/PLI/FIR, and actual capture dimensions.
 
-The existing `/client.html`, server WebRTC, and WS-binary fallback are unchanged.
-The native trial stops the server video pipeline only while that trial session
-is active; stopping it (or a failed start) restores the server pipeline.
+`/client.html` now uses this lane by default: it sends `native_capture_start`
+over its authenticated session socket, receives the direct Chrome track, and
+automatically falls back to server WebRTC (then the existing WS-binary path)
+if capture or the native peer fails. The isolated `/native-capture` viewer is
+kept for A/B measurements. The native lane stops the server video pipeline only
+while it is active; stopping it (or a failed start) restores the server
+pipeline.
 
 ## Run it
 
@@ -47,6 +51,10 @@ is active; stopping it (or a failed start) restores the server pipeline.
 7. Change width/height/DPR and click **Resize**. The native track should follow
    the new CSS viewport/surface without an ICE reconnect.
 8. Compare against `http://<server>:8446/client.html` on the same machine.
+   The production client should report `window.__FIXI_STREAM_LANE__ === 'chrome-native'`
+   and expose `window.__FIXI_STREAM_STATS__` (presented FPS, frame-time
+   p95/max, input-to-present, codec/encoder, bitrate, RTT, loss, and capture
+   dimensions). `?native=0` forces the old server path for comparison.
 
 ## Notes / failure modes
 

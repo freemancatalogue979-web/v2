@@ -138,4 +138,190 @@ ok("native_capture_start" in api and "native_webrtc_ice_candidate" in api,
    "main /ws routes native control without displacing existing WebRTC")
 ok("hmac.compare_digest" in api, "controller token is checked")
 
-print(f"native capture trial: {CHECKS} checks passed")
+# 5. Production client integration -----------------------------------------
+client = source("client.html")
+for needle, label in (
+    ("native_capture_start", "client.html requests the native lane"),
+    ("native_webrtc_offer", "client.html creates the direct SDP offer"),
+    ("native_webrtc_answer", "client.html consumes the controller answer"),
+    ("native_webrtc_ice_candidate", "client.html trickles ICE to the controller"),
+    ("native_capture_available", "client.html uses the server capability advert"),
+    ("fallbackToServerWebRTC", "client.html has a native failure fallback"),
+    ("type: 'native_capture_stop'", "fallback stops the orphaned native lane"),
+    ("window.__FIXI_STREAM_STATS__", "client.html exposes presented-frame diagnostics"),
+):
+    ok(needle in client, label)
+
+ok("native_capture_available" in api,
+   "session_info advertises native capture to the production client")
+ok("captureWidth" in client and "captureHeight" in client,
+   "client asks for the real CSS x DPR capture surface")
+ok("videoConstraints.width = {ideal: captureWidth}" in controller
+   and "videoConstraints.height = {ideal: captureHeight}" in controller,
+   "controller requests full-size capture without capping live resize")
+ok("native_options[\"captureWidth\"]" in session_src,
+   "resize updates the physical surface used by native re-acquire")
+
+# 6. Reconnect reuse and stale-start safety --------------------------------
+session_src = source("session.py")
+ok("viewer_generation" in session_src and "expected_bridge" in session_src,
+   "native starts are fenced against stale sockets/restarts")
+ok("capture_target_id" in session_src,
+   "native reconnect reuses only the track for the active content tab")
+
+class _Target:
+    pass
+
+class _LiveControllerPage:
+    def is_closed(self):
+        return False
+
+class _Bridge:
+    def __init__(self, target_id="target-1"):
+        self.capturing = True
+        self.controller_ready = asyncio.Event()
+        self.controller_ready.set()
+        self.capture_target_id = target_id
+        self.last_stats = {"width": 1170, "height": 2532, "frameRate": 60}
+        self.last_options = {}
+        self.ice_servers = [{"urls": "stun:test"}]
+        self.attached = []
+        self.controller_messages = []
+        self.last_error = ""
+        self.started_at = None
+
+    async def attach_viewer(self, ws):
+        self.attached.append(ws)
+
+    async def send_controller(self, payload):
+        self.controller_messages.append(payload)
+
+    def status(self):
+        return {"capturing": self.capturing}
+
+
+def _native_session(bridge, *, current=True):
+    s = NeoStreamingSession.__new__(NeoStreamingSession)
+    s.session_id = "native-reuse-test"
+    s.is_active = True
+    s._native_start_lock = asyncio.Lock()
+    s._native_bridge = bridge
+    s._native_controller_page = _LiveControllerPage()
+    s._native_controller_opening = False
+    s._native_generation = 0
+    s._native_stop_task = None
+    target = _Target()
+    s.get_active_page = lambda: target
+    s._page_target_identity = lambda _target: "target-1"
+    s.is_websocket_current = lambda _ws, _generation: current
+    calls = []
+    async def _stop():
+        calls.append("stop")
+    async def _resume():
+        calls.append("resume")
+    s.stop_server_video_pipeline = _stop
+    s.resume_server_video_pipeline = _resume
+    return s, target, calls
+
+
+async def _reuse_checks():
+    bridge = _Bridge()
+    s, _target, calls = _native_session(bridge)
+    viewer = object()
+    result = await s.start_native_capture(
+        viewer_ws=viewer, options={}, viewer_generation=1
+    )
+    ok(result["capture"]["width"] == 1170, "reconnect reuses the live Chrome track")
+    ok(bridge.attached == [viewer], "reconnect attaches the new viewer socket")
+    ok(calls == ["stop"], "reuse does not restart the server encoder")
+
+    stale = _Bridge()
+    s2, _target2, calls2 = _native_session(stale, current=False)
+    raised = False
+    try:
+        await s2.start_native_capture(
+            viewer_ws=object(), options={}, viewer_generation=1
+        )
+    except RuntimeError as exc:
+        raised = "no longer current" in str(exc)
+    ok(raised, "a stale socket cannot take over native capture")
+    ok(calls2 == [], "stale start is rejected before touching the server pipeline")
+
+    other = _Bridge()
+    s3, _target3, calls3 = _native_session(_Bridge())
+    raised = False
+    try:
+        await s3.start_native_capture(
+            viewer_ws=None, options={}, expected_bridge=other
+        )
+    except RuntimeError as exc:
+        raised = "stopped" in str(exc)
+    ok(raised, "a cancelled restart cannot create/reacquire a new lane")
+    ok(calls3 == [], "stale restart is rejected before stopping the fallback")
+
+    # A start queued behind a native_capture_stop must not re-open capture.
+    s4, _target4, calls4 = _native_session(_Bridge())
+    s4._native_generation = 7
+    raised = False
+    try:
+        await s4.start_native_capture(
+            viewer_ws=None, options={}, expected_native_generation=6
+        )
+    except RuntimeError as exc:
+        raised = "superseded" in str(exc)
+    ok(raised, "a start queued before stop is fenced by the native generation")
+    ok(calls4 == [], "stale queued start never touches the server pipeline")
+
+
+asyncio.run(_reuse_checks())
+
+
+class _CaptureTarget:
+    async def title(self):
+        return "content"
+
+    async def evaluate(self, *_args):
+        return True
+
+    async def bring_to_front(self):
+        return None
+
+
+async def _failure_restores_server():
+    bridge = _Bridge(target_id="old-target")
+    s, _target, calls = _native_session(bridge)
+    s.get_active_page = lambda: _CaptureTarget()
+    s._native_controller_page = _LiveControllerPage()
+    async def _deny(*_args, **_kwargs):
+        return {"ok": False, "error": "capture denied"}
+    s._evaluate_with_user_gesture = _deny
+    raised = False
+    try:
+        await s.start_native_capture(viewer_ws=None, options={})
+    except RuntimeError as exc:
+        raised = "capture denied" in str(exc)
+    ok(raised, "a Chrome capture failure is reported")
+    ok(calls == ["stop", "resume"],
+       "failed re-acquire stops the stale native track and restores server video")
+    ok(bridge.capturing is False, "failed re-acquire clears stale capturing state")
+    ok(any(m.get("type") == "stop" for m in bridge.controller_messages),
+       "failed re-acquire tells the controller to release the old track")
+
+
+asyncio.run(_failure_restores_server())
+
+
+async def _stop_generation_checks():
+    s, _target, _calls = _native_session(_Bridge())
+    s._native_generation = 4
+    await s.stop_native_capture(advance_generation=False)
+    ok(s._native_generation == 4,
+       "the API's reserved stop generation is not advanced twice")
+    await s.stop_native_capture(advance_generation=True)
+    ok(s._native_generation == 5,
+       "direct stop callers still advance the generation themselves")
+
+
+asyncio.run(_stop_generation_checks())
+
+print(f"native capture production: {CHECKS} checks passed")

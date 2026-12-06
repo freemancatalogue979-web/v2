@@ -247,10 +247,11 @@ class UltraConfig:
     enable_extension_capture: bool = True
     enable_live_library: bool = True
 
-    # native_capture_enabled: isolated Chrome-native getDisplayMedia /
-    #                          direct-to-viewer WebRTC trial.  This adds only
-    #                          automation switches to newly launched Chrome;
-    #                          the existing server WebRTC/WS paths stay intact.
+    # native_capture_enabled: Chrome-native getDisplayMedia capture and
+    #                          direct-to-viewer WebRTC. client.html prefers
+    #                          this lane and falls back to server WebRTC/WS.
+    #                          Adds automation switches to newly launched
+    #                          Chrome; existing browser processes need restart.
     native_capture_enabled: bool = True
 
     # -------------------------------------------------------------------------

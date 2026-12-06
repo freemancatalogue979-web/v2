@@ -455,13 +455,15 @@ class NeoStreamingSession:
         self._streamer = None
         self._streaming_type = "cdp"
 
-        # Chrome-native capture trial (getDisplayMedia + direct WebRTC).
-        # Kept entirely separate from the server aiortc pipeline above.
+        # Chrome-native capture/direct WebRTC. Kept entirely separate from
+        # the server aiortc pipeline above so either lane can be selected.
         self._native_bridge = None
         self._native_controller_page = None
         self._native_controller_opening = False
         self._native_start_lock = asyncio.Lock()
         self._native_restart_task: Optional[asyncio.Task] = None
+        self._native_stop_task: Optional[asyncio.Task] = None
+        self._native_generation = 0
         
         # Profile management
         self._profile_saved = False
@@ -1941,9 +1943,16 @@ class NeoStreamingSession:
                     log_error(f"[TABS] Error switching CDP screencast: {e}")
 
             # A native-capture track is bound to one tab.  Re-acquire it when
-            # the user opens/activates another content tab.
+            # the user opens/activates another content tab.  If a start is
+            # already in flight it may have captured the old tab just before
+            # this switch; force a queued restart so it cannot leave the
+            # stream bound to the previous renderer.
             if getattr(self, "_native_bridge", None) is not None:
-                self._schedule_native_capture_restart("tab_switch")
+                start_lock = getattr(self, "_native_start_lock", None)
+                in_flight = bool(start_lock is not None and start_lock.locked())
+                self._schedule_native_capture_restart(
+                    "tab_switch", force=in_flight
+                )
             
             # Send updated metadata
             try:
@@ -2041,6 +2050,31 @@ class NeoStreamingSession:
         except Exception as e:
             log_error(f"Error saving profile info: {e}")
 
+    def _ensure_session_background_tasks(self, include_stream_monitor: bool = False) -> None:
+        """Start non-video session maintenance exactly once.
+
+        Cookie/profile sync and URL transition reporting are session concerns,
+        not server-encoder concerns. They must keep running while the native
+        Chrome lane owns video, and they must not be duplicated when the
+        server pipeline is stopped/resumed around a native session.
+        """
+        if not self.is_active:
+            return
+        specs = []
+        if include_stream_monitor:
+            specs.append(("_stream_monitor_task", self._stream_monitor))
+        specs.extend([
+            ("_profile_sync_task", self._profile_sync_loop),
+            ("_page_transition_task", self._page_transition_monitor),
+        ])
+        for attr, factory in specs:
+            task = getattr(self, attr, None)
+            if task is None or task.done():
+                try:
+                    setattr(self, attr, asyncio.create_task(factory()))
+                except Exception:
+                    logger.debug("[SESSION] could not start %s", attr, exc_info=True)
+
     async def _streaming_loop_independent(self):
         """
         INDEPENDENT STREAMING LOOP - Runs in its own task, completely separate from other operations.
@@ -2132,12 +2166,11 @@ class NeoStreamingSession:
                 except Exception as notify_err:
                     log(f"[INDEPENDENT] Failed to send webrtc_ready: {notify_err}")
 
-                # Start monitoring tasks (tracked so the native trial can
-                # stop/restart the whole server video stack without leaving
-                # duplicate monitors behind).
-                self._stream_monitor_task = asyncio.create_task(self._stream_monitor())
-                self._profile_sync_task = asyncio.create_task(self._profile_sync_loop())
-                self._page_transition_task = asyncio.create_task(self._page_transition_monitor())
+                # Start monitoring tasks (tracked so the native lane can
+                # stop/restart the server video stack without leaving
+                # duplicate monitors behind). Profile sync and page
+                # transitions are session-level and survive native capture.
+                self._ensure_session_background_tasks(include_stream_monitor=True)
 
                 # Main independent loop - keep task alive while the streamer runs.
                 # The streamer has its own screencast/watchdog/keepalive tasks,
@@ -3199,6 +3232,16 @@ class NeoStreamingSession:
                 css_height=css_h,
             ))
             self.supersample_scale = scale
+            # Keep a pending native re-acquire aimed at the new physical
+            # surface; a tab switch after resize must not reuse stale ideals.
+            native_bridge = getattr(self, "_native_bridge", None)
+            if native_bridge is not None:
+                native_options = dict(
+                    getattr(native_bridge, "last_options", None) or {}
+                )
+                native_options["captureWidth"] = max(1, int(round(css_w * scale)))
+                native_options["captureHeight"] = max(1, int(round(css_h * scale)))
+                native_bridge.last_options = native_options
             size = {
                 'width': css_w,
                 'height': css_h,
@@ -3306,8 +3349,14 @@ class NeoStreamingSession:
             if not self.websocket or getattr(self.websocket, 'closed', False):
                 return
             await self.websocket.send_json(self._stream_meta_payload())
+            native_bridge = getattr(self, "_native_bridge", None)
+            native_active = bool(
+                native_bridge is not None
+                and getattr(native_bridge, "capturing", False)
+            )
             if (
                 include_webrtc_ready
+                and not native_active
                 and _AIORTC_AVAILABLE
                 and self._streamer is not None
                 and getattr(self._streamer, 'is_active', False)
@@ -3405,13 +3454,13 @@ class NeoStreamingSession:
             except Exception:
                 logger.debug("[NATIVE-CAPTURE] server streaming task stop failed", exc_info=True)
         self._streaming_task = None
-        for attr in (
-            "_stream_monitor_task", "_profile_sync_task", "_page_transition_task"
-        ):
-            monitor = getattr(self, attr, None)
-            if monitor is not None and not monitor.done():
-                monitor.cancel()
-            setattr(self, attr, None)
+        monitor = getattr(self, "_stream_monitor_task", None)
+        if monitor is not None and not monitor.done():
+            monitor.cancel()
+        self._stream_monitor_task = None
+        # Cookie/profile persistence and navigation reporting are not video
+        # work; keep them alive across the native/server lane switch.
+        self._ensure_session_background_tasks(include_stream_monitor=False)
         streamer = getattr(self, "_streamer", None)
         self._streamer = None
         if streamer is not None:
@@ -3430,6 +3479,7 @@ class NeoStreamingSession:
         try:
             if not self.is_active:
                 return
+            self._ensure_session_background_tasks(include_stream_monitor=False)
             task = getattr(self, "_streaming_task", None)
             if task is not None and not task.done():
                 return
@@ -3492,12 +3542,24 @@ class NeoStreamingSession:
                 pass
 
     async def start_native_capture(self, viewer_ws: Any = None,
-                                   options: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+                                   options: Optional[Dict[str, Any]] = None,
+                                   viewer_generation: Optional[int] = None,
+                                   expected_bridge: Any = None,
+                                   expected_native_generation: Optional[int] = None) -> Dict[str, Any]:
         """Open/reuse the controller tab and start Chrome tab capture.
 
         Returns the actual captured track settings reported by Chrome.  The
         caller is responsible for advertising native_capture_ready only after
         this method succeeds.
+
+        ``viewer_generation`` prevents a delayed start from an old WebSocket
+        from stealing the viewer slot after a reconnect. ``expected_bridge``
+        is used by the server's automatic re-acquire task: if the operator or
+        client has already stopped that native lane, the stale task must not
+        create a fresh bridge behind the fallback's back.
+        ``expected_native_generation`` fences every in-flight start against a
+        concurrent native_capture_stop; without it a delayed start could
+        re-open Chrome capture after the client had already fallen back.
         """
         from native_capture import (
             NATIVE_CAPTURE_TARGET_TITLE,
@@ -3519,16 +3581,73 @@ class NeoStreamingSession:
             if k not in ("type", "session_id")
         }
         async with self._native_start_lock:
-            # The trial exists to prove zero server video work; do not run the
-            # aiortc/OpenCV pipeline alongside Chrome's encoder.
-            await self.stop_server_video_pipeline()
-
             native_started = False
+            abandoned = False
             try:
+                if (expected_native_generation is not None
+                        and self._native_generation != expected_native_generation):
+                    abandoned = True
+                    raise RuntimeError("native capture start was superseded by a stop")
+                # The active tab may have changed while this start waited for
+                # the lock; only reuse/capture the tab that is active now.
+                target = self.get_active_page()
+                if target is None:
+                    raise RuntimeError("no active content tab to capture")
+                target_identity = self._page_target_identity(target) or f"object:{id(target)}"
                 bridge = self._native_bridge
+                if expected_bridge is not None and bridge is not expected_bridge:
+                    abandoned = True
+                    raise RuntimeError("native capture was stopped before it could restart")
+                if viewer_ws is not None and viewer_generation is not None:
+                    try:
+                        current = self.is_websocket_current(viewer_ws, viewer_generation)
+                    except Exception:
+                        current = False
+                    if not current:
+                        abandoned = True
+                        raise RuntimeError("native capture viewer socket is no longer current")
+
+                # Native and server video must never encode at the same time.
+                # This happens only after the stale-task guards above so a
+                # cancelled reconnect cannot stop the fallback lane.
+                await self.stop_server_video_pipeline()
+                if (expected_native_generation is not None
+                        and self._native_generation != expected_native_generation):
+                    abandoned = True
+                    raise RuntimeError("native capture start was stopped")
+
+                # Reconnect fast path: the controller/track survived the socket
+                # drop. Reuse it only when the content tab is still the one the
+                # track is bound to; tab changes force a fresh acquisition.
+                if (bridge is not None and bridge.capturing
+                        and bridge.controller_ready.is_set()
+                        and self._native_controller_alive()
+                        and getattr(bridge, "capture_target_id", None) == target_identity):
+                    if viewer_ws is not None:
+                        await bridge.attach_viewer(viewer_ws)
+                    if options:
+                        bridge.last_options = dict(options)
+                    ice_servers = list(getattr(bridge, "ice_servers", None) or [
+                        {"urls": "stun:stun.l.google.com:19302"},
+                        {"urls": "stun:stun1.l.google.com:19302"},
+                    ])
+                    log(f"[NATIVE-CAPTURE] reusing live Chrome track for {self.session_id}")
+                    native_started = True
+                    return {
+                        "ok": True,
+                        "session_id": self.session_id,
+                        "capture": dict(bridge.last_stats or {}),
+                        "ice_servers": ice_servers,
+                        "controller": bridge.status(),
+                    }
+
                 if bridge is None:
                     bridge = await create_bridge(self.session_id, new_native_capture_token())
                     self._native_bridge = bridge
+                # This attempt is going to replace any previous track. Mark
+                # it non-capturing now so a failure cannot leave a stale
+                # ``capturing=True`` suppressing the server fallback forever.
+                bridge.capturing = False
                 if viewer_ws is not None:
                     await bridge.attach_viewer(viewer_ws)
                 if options:
@@ -3576,6 +3695,7 @@ class NeoStreamingSession:
                 target = self.get_active_page()
                 if target is None:
                     raise RuntimeError("content tab disappeared before capture")
+                target_identity = self._page_target_identity(target) or f"object:{id(target)}"
 
                 try:
                     old_title = await target.title()
@@ -3591,11 +3711,29 @@ class NeoStreamingSession:
 
                 ice_servers = options.get("iceServers") or [
                     {"urls": "stun:stun.l.google.com:19302"},
-                    {"urls": "stun:stun1.l.google.com:19302"},
+                    {"urls": "stun1.l.google.com:19302"},
                 ]
+                viewport = getattr(self, "viewport", None) or {}
+                css_w = max(1, int(viewport.get("width", 1920) or 1920))
+                css_h = max(1, int(viewport.get("height", 1080) or 1080))
+                capture_scale = float(
+                    getattr(self, "supersample_scale", 0)
+                    or getattr(self, "pixel_ratio", 1.0) or 1.0
+                )
+                capture_width = int(options.get("captureWidth") or round(css_w * capture_scale))
+                capture_height = int(options.get("captureHeight") or round(css_h * capture_scale))
+                capture_width = max(1, min(7680, capture_width))
+                capture_height = max(1, min(4320, capture_height))
+                frame_rate = max(1, min(60, int(options.get("frameRate", 60) or 60)))
+                bitrate = max(
+                    100_000,
+                    min(50_000_000, int(options.get("bitrate", 12_000_000) or 12_000_000)),
+                )
                 payload = {
-                    "frameRate": int(options.get("frameRate", 60) or 60),
-                    "bitrate": int(options.get("bitrate", 12_000_000) or 12_000_000),
+                    "frameRate": frame_rate,
+                    "captureWidth": capture_width,
+                    "captureHeight": capture_height,
+                    "bitrate": bitrate,
                     "contentHint": str(options.get("contentHint", "detail") or "detail"),
                     "degradationPreference": str(
                         options.get("degradationPreference", "maintain-resolution")
@@ -3630,6 +3768,11 @@ class NeoStreamingSession:
                     except Exception:
                         pass
 
+                if (expected_native_generation is not None
+                        and self._native_generation != expected_native_generation):
+                    abandoned = True
+                    raise RuntimeError("native capture start was stopped")
+
                 if not isinstance(result, dict) or not result.get("ok"):
                     message = (
                         result.get("error") if isinstance(result, dict) else str(result)
@@ -3641,6 +3784,8 @@ class NeoStreamingSession:
                 bridge.started_at = time.time()
                 bridge.last_error = ""
                 bridge.last_stats = dict(result.get("settings") or {})
+                bridge.capture_target_id = target_identity
+                bridge.ice_servers = list(ice_servers)
                 try:
                     # Input belongs to the content tab, not the controller.
                     await target.bring_to_front()
@@ -3652,6 +3797,19 @@ class NeoStreamingSession:
                     f"{bridge.last_stats.get('height', '?')} "
                     f"@ {bridge.last_stats.get('frameRate', '?')}fps"
                 )
+                # The user may have switched tabs while Chrome was showing
+                # its capture prompt. The scheduler normally catches this via
+                # the start lock; this post-acquire check closes the remaining
+                # race and re-acquires the now-active renderer.
+                current_target = self.get_active_page()
+                current_identity = (
+                    self._page_target_identity(current_target)
+                    if current_target is not None else None
+                ) or (f"object:{id(current_target)}" if current_target is not None else None)
+                if current_target is None or current_identity != target_identity:
+                    self._schedule_native_capture_restart(
+                        "tab_switch", force=True
+                    )
                 native_started = True
                 return {
                     "ok": True,
@@ -3661,10 +3819,21 @@ class NeoStreamingSession:
                     "controller": bridge.status(),
                 }
             finally:
-                if not native_started:
+                if not native_started and not abandoned:
+                    # A failed re-acquire may already have released the old
+                    # Chrome track. Always tell the controller to stop it
+                    # before the server encoder comes back, and always resume
+                    # the fallback lane unless a newer/native owner exists.
                     bridge = getattr(self, "_native_bridge", None)
-                    if not (bridge is not None and bridge.capturing):
-                        await self.resume_server_video_pipeline()
+                    if bridge is not None:
+                        bridge.capturing = False
+                        try:
+                            await asyncio.wait_for(
+                                bridge.send_controller({"type": "stop"}), timeout=2.0
+                            )
+                        except Exception:
+                            pass
+                    await self.resume_server_video_pipeline()
 
     async def handle_native_webrtc_offer(self, sdp: str, sdp_type: str = "offer",
                                          options: Optional[Dict[str, Any]] = None) -> None:
@@ -3687,22 +3856,39 @@ class NeoStreamingSession:
             "candidate": candidate_data,
         })
 
-    async def stop_native_capture(self) -> None:
+    async def stop_native_capture(self, advance_generation: bool = True) -> None:
         from native_capture import drop_bridge
 
+        # The WebSocket endpoint reserves the generation synchronously when
+        # it receives native_capture_stop, then calls us with
+        # advance_generation=False.  Direct callers (cleanup) advance here.
+        if advance_generation:
+            self._native_generation += 1
+        restart_task = getattr(self, "_native_restart_task", None)
+        if restart_task is not None and not restart_task.done():
+            restart_task.cancel()
+            try:
+                await asyncio.wait_for(restart_task, timeout=1.0)
+            except (asyncio.CancelledError, asyncio.TimeoutError):
+                pass
+            except Exception:
+                pass
+        self._native_restart_task = None
         bridge = getattr(self, "_native_bridge", None)
         self._native_bridge = None
         if bridge is not None:
             bridge.capturing = False
             try:
-                await bridge.send_controller({"type": "stop"})
+                await asyncio.wait_for(
+                    bridge.send_controller({"type": "stop"}), timeout=2.0
+                )
             except Exception:
                 pass
         page = getattr(self, "_native_controller_page", None)
         self._native_controller_page = None
         if page is not None:
             try:
-                await page.close()
+                await asyncio.wait_for(page.close(), timeout=3.0)
             except Exception:
                 pass
         try:
@@ -3725,22 +3911,55 @@ class NeoStreamingSession:
         if task is not None and not task.done():
             return
 
+        generation = self._native_generation
+
         async def _restart() -> None:
             try:
-                await asyncio.sleep(0.6)
-                if self._native_bridge is not bridge:
+                if self._native_bridge is not bridge or self._native_generation != generation:
                     return
+                # Tell the viewer to hold its current peer through the brief
+                # tab-switch/track-ended re-acquisition instead of treating
+                # the controller's intentional peer close as a failure. Send
+                # this before the settle delay so a fast ICE failure cannot
+                # win the race and tear down the native lane.
+                try:
+                    await bridge.send_viewer({
+                        "type": "native_capture_status",
+                        "stage": "restarting",
+                        "reason": reason,
+                        "message": "Re-acquiring Chrome capture for the active tab",
+                    })
+                except Exception:
+                    pass
+                await asyncio.sleep(0.6)
+                if self._native_bridge is not bridge or self._native_generation != generation:
+                    return
+                # Never attach a stale socket that is still waiting for its
+                # disconnect cleanup; the new /ws connection will request (or
+                # has already requested) its own native start.
+                viewer = bridge.viewer_ws
+                if viewer is not None and viewer is not getattr(self, "websocket", None):
+                    viewer = None
                 await self.start_native_capture(
-                    viewer_ws=bridge.viewer_ws,
+                    viewer_ws=viewer,
                     options=dict(getattr(bridge, "last_options", {}) or {}),
+                    expected_bridge=bridge,
+                    expected_native_generation=generation,
                 )
+                if self._native_bridge is not bridge or self._native_generation != generation:
+                    return
                 await bridge.send_viewer({
                     "type": "native_capture_ready",
                     "reason": reason,
                     "session_id": self.session_id,
                     "capture": bridge.last_stats,
+                    "ice_servers": list(getattr(bridge, "ice_servers", None) or []),
                 })
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:
+                if self._native_bridge is not bridge or self._native_generation != generation:
+                    return
                 logger.warning("[NATIVE-CAPTURE] restart after %s failed: %s", reason, exc)
                 try:
                     await bridge.send_viewer({

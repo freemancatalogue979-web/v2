@@ -324,15 +324,23 @@
     setState('requesting automatic tab source…');
 
     const frameRate = Math.max(1, Number(startOptions.frameRate) || 60);
+    const captureWidth = Math.max(0, Number(startOptions.captureWidth) || 0);
+    const captureHeight = Math.max(0, Number(startOptions.captureHeight) || 0);
+    const videoConstraints = {
+      displaySurface: 'browser',
+      frameRate: {ideal: frameRate, max: frameRate},
+    };
+    // Ideal dimensions request the tab's real physical surface without
+    // capping it: when the operator resizes/DPR-changes the tab, the live
+    // track must be free to follow the new size.
+    if (captureWidth > 0) videoConstraints.width = {ideal: captureWidth};
+    if (captureHeight > 0) videoConstraints.height = {ideal: captureHeight};
     let media;
     let pickerTimer = null;
     try {
       const captureRequest = navigator.mediaDevices.getDisplayMedia({
         audio: false,
-        video: {
-          displaySurface: 'browser',
-          frameRate: {ideal: frameRate, max: frameRate},
-        },
+        video: videoConstraints,
         preferCurrentTab: false,
         selfBrowserSurface: 'include',
         surfaceSwitching: 'exclude',

@@ -544,6 +544,17 @@
                     console.warn.apply(console, Array.prototype.slice.call(arguments, 1));
                 } catch (e) {}
             };
+            // Native capture is the default production lane. `?native=0` is
+            // an operator escape hatch for comparing the server-encoded path
+            // without changing the server configuration.
+            const nativeCaptureRequested = function () {
+                try {
+                    const value = new URLSearchParams(window.location.search).get('native');
+                    if (value === '0') return false;
+                    if (value === '1') return true;
+                } catch (e) {}
+                return true;
+            };
 let currentBrandColor = '#888';
 
 function parseRgbColor(color) {
@@ -5165,6 +5176,50 @@ function applySpinnerColorFromHex(hexColor) {
                     videoLoopStarted: false,
                     restartTimer: null
                 },
+                // Chrome-native capture/direct-WebRTC lane. The automation
+                // Chrome captures its own content tab and encodes the track;
+                // Python relays only authenticated SDP/ICE. The normal
+                // server WebRTC and WS-binary paths remain the fallback.
+                native: {
+                    preferred: true,
+                    decided: false,
+                    available: false,
+                    starting: false,
+                    active: false,
+                    connected: false,
+                    connecting: false,
+                    failed: false,
+                    stopping: false,
+                    restarting: false,
+                    pc: null,
+                    iceServers: [],
+                    capture: null,
+                    controllerStats: {},
+                    peerState: 'new',
+                    pendingRemoteIce: [],
+                    pendingLocalIce: [],
+                    offerSent: false,
+                    hasTrack: false,
+                    deferredWebRTCReady: null,
+                    sawServerWebRTCReady: false,
+                    startTimer: null,
+                    fallbackTimer: null,
+                    firstFrameTimer: null,
+                    statsTimer: null,
+                    generation: 0,
+                    options: {},
+                    status: '',
+                    lastError: '',
+                    everConnected: false,
+                    stats: {},
+                    metricsStarted: false,
+                    presentedWindow: [],
+                    frameTimes: [],
+                    lastPresentedAt: 0,
+                    lastInputAt: 0,
+                    lastInputToPresentMs: 0,
+                    lastStatsLog: 0
+                },
                 
                 // Android tap-to-close keyboard state
                 pendingKeyboardDismissTap: null,
@@ -6027,6 +6082,11 @@ async function startWebRTC() {
             if (st === 'connected' || st === 'completed') {
                 rtc.connected = true;
                 rtc.connecting = false;
+                try {
+                    if (!state.native || state.native.failed || !state.native.preferred) {
+                        window.__FIXI_STREAM_LANE__ = 'server-webrtc';
+                    }
+                } catch (e) {}
                 startVideoPresentation();
                 try { send({ type: 'stream_nudge' }); } catch (e) {}
             } else if (st === 'failed' || st === 'closed') {
@@ -6070,6 +6130,18 @@ async function startWebRTC() {
 }
 
 async function handleWebRTCReady(message) {
+    const native = state.native;
+    if (native) {
+        native.sawServerWebRTCReady = true;
+        // While Chrome-native capture is preferred (or its session_info
+        // decision is still in flight), keep the server path ready but do not
+        // start a second encoder/peer. A native failure releases this exact
+        // ready message or a fresh one from the resumed server pipeline.
+        if (native.preferred && !native.failed && (!native.decided || native.available)) {
+            native.deferredWebRTCReady = message;
+            return;
+        }
+    }
     const rtc = state.rtc;
     rtc.enabled = true;
     rtc.iceServers = Array.isArray(message && message.ice_servers)
@@ -6102,6 +6174,691 @@ async function handleWebRTCRemoteIce(message) {
         await pc.addIceCandidate(candidate instanceof RTCIceCandidate ? candidate : new RTCIceCandidate(candidate));
     } catch (e) {
         warnRare('webrtc-ice', '[WEBRTC] remote candidate failed', e);
+    }
+}
+
+// ---- Chrome-native capture / direct-to-viewer WebRTC -----------------------
+// The automation Chrome owns the capture + encode. The viewer creates the
+// peer, receives Chrome's MediaStreamTrack directly, and keeps the existing
+// canvas/input pipeline. Python only relays authenticated SDP/ICE/control.
+function clearNativeTimer(name) {
+    const n = state.native;
+    if (!n || !n[name]) return;
+    clearTimeout(n[name]);
+    n[name] = null;
+}
+
+function clearNativeTimers() {
+    clearNativeTimer('startTimer');
+    clearNativeTimer('fallbackTimer');
+    clearNativeTimer('firstFrameTimer');
+    clearNativeTimer('statsTimer');
+}
+
+function closeNativePeer() {
+    const n = state.native;
+    if (!n) return;
+    const pc = n.pc;
+    n.pc = null;
+    n.connecting = false;
+    n.connected = false;
+    n.offerSent = false;
+    n.hasTrack = false;
+    n.pendingRemoteIce = [];
+    n.pendingLocalIce = [];
+    clearNativeTimer('firstFrameTimer');
+    if (pc) {
+        try { pc.ontrack = null; pc.onicecandidate = null; pc.onconnectionstatechange = null; pc.oniceconnectionstatechange = null; } catch (e) {}
+        try { pc.close(); } catch (e) {}
+    }
+}
+
+function stopNativeClient(clearVideo) {
+    const n = state.native;
+    if (!n) return;
+    n.stopping = true;
+    n.restarting = false;
+    n.generation += 1;
+    clearNativeTimers();
+    closeNativePeer();
+    n.starting = false;
+    n.active = false;
+    n.connected = false;
+    n.connecting = false;
+    n.hasTrack = false;
+    n.metricsStarted = false;
+    if (clearVideo) {
+        const video = streamVideoElement();
+        if (video) {
+            try { video.pause(); } catch (e) {}
+            try { video.srcObject = null; } catch (e) {}
+        }
+        state.rtc.videoLoopStarted = false;
+    }
+}
+
+function resetNativeTransportForConnection() {
+    const n = state.native;
+    if (!n) return;
+    stopNativeClient(false);
+    n.stopping = false;
+    n.decided = false;
+    n.available = false;
+    n.failed = false;
+    n.everConnected = false;
+    n.hasTrack = false;
+    n.restarting = false;
+    n.deferredWebRTCReady = null;
+    n.sawServerWebRTCReady = false;
+    n.capture = null;
+    n.controllerStats = {};
+    n.peerState = 'new';
+    n.status = '';
+    n.lastError = '';
+    n.stats = {};
+    n.presentedWindow = [];
+    n.frameTimes = [];
+    n.lastPresentedAt = 0;
+    n.lastInputAt = 0;
+    n.lastInputToPresentMs = 0;
+    n.lastStatsLog = 0;
+    // Signaling from the previous socket belongs to the previous peer. Never
+    // flush a stale native offer/ICE/stop into the new session.
+    if (Array.isArray(state.outgoingQueue)) {
+        state.outgoingQueue = state.outgoingQueue.filter(function (raw) {
+            try {
+                const msg = JSON.parse(raw);
+                const type = msg && typeof msg.type === 'string' ? msg.type : '';
+                return !(type.indexOf('native_') === 0 || type.indexOf('webrtc_') === 0);
+            } catch (e) {
+                return true;
+            }
+        });
+    }
+}
+
+function nativeCaptureAvailableForClient() {
+    const n = state.native;
+    return !!(n && n.decided && n.available && !n.failed && !n.stopping
+        && typeof RTCPeerConnection !== 'undefined');
+}
+
+function nativeCaptureRequestOptions() {
+    const cssW = Math.max(1, Number(state.viewport.width) || state.streamCssWidth || window.innerWidth || 1);
+    const cssH = Math.max(1, Number(state.viewport.height) || state.streamCssHeight || window.innerHeight || 1);
+    const dpr = Math.max(1, Number(window.devicePixelRatio) || Number(state.dpr) || 1);
+    const surfacePixels = cssW * cssH * dpr * dpr;
+    const options = {
+        frameRate: 60,
+        // Ask Chrome for the real tab/compositor size. Without these ideals
+        // Chromium may fall back to a small default capture surface even
+        // though the viewer is a high-DPR desktop/phone.
+        captureWidth: Math.max(1, Math.round(cssW * dpr)),
+        captureHeight: Math.max(1, Math.round(cssH * dpr)),
+        bitrate: surfacePixels > 2500000 ? 20000000 : 12000000,
+        contentHint: 'detail',
+        degradationPreference: 'maintain-resolution',
+        codec: 'default'
+    };
+    try {
+        const q = new URLSearchParams(window.location.search);
+        if (q.get('native_fps')) options.frameRate = Math.max(1, Math.min(60, Number(q.get('native_fps')) || 60));
+        if (q.get('native_bitrate')) options.bitrate = Math.max(100000, Number(q.get('native_bitrate')) || options.bitrate);
+        if (q.get('native_hint')) options.contentHint = String(q.get('native_hint'));
+        if (q.get('native_degradation')) options.degradationPreference = String(q.get('native_degradation'));
+        if (q.get('native_codec')) options.codec = String(q.get('native_codec'));
+    } catch (e) {}
+    return options;
+}
+
+function startNativeCapture(reason) {
+    const n = state.native;
+    if (!nativeCaptureAvailableForClient()) return;
+    if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return;
+    if (n.starting || (n.active && n.pc && !n.failed)) return;
+    n.starting = true;
+    n.stopping = false;
+    n.restarting = false;
+    n.connected = false;
+    n.hasTrack = false;
+    n.lastError = '';
+    n.generation += 1;
+    const generation = n.generation;
+    n.options = nativeCaptureRequestOptions();
+    clearNativeTimer('startTimer');
+    clearNativeTimer('fallbackTimer');
+    // The server encoder must not compete with Chrome's encoder.
+    try { stopWebRTC(true); } catch (e) {}
+    const payload = Object.assign({type: 'native_capture_start'}, n.options, {
+        reason: reason || 'client'
+    });
+    send(payload);
+    n.status = 'requesting Chrome-native capture';
+    dlog('[NATIVE] capture requested', payload);
+    n.startTimer = setTimeout(function () {
+        n.startTimer = null;
+        if (n.generation !== generation || !n.starting || n.connected || n.failed) return;
+        n.lastError = 'Chrome-native capture start timed out';
+        fallbackToServerWebRTC('start-timeout');
+    }, 45000);
+}
+
+function updateStreamGeometryFromNative() {
+    const n = state.native;
+    const cssW = Math.max(1, Math.round(Number(state.viewport.width) || state.streamCssWidth || window.innerWidth || 1));
+    const cssH = Math.max(1, Math.round(Number(state.viewport.height) || state.streamCssHeight || window.innerHeight || 1));
+    const dpr = Math.max(1, Number(window.devicePixelRatio) || Number(state.dpr) || 1);
+    state.streamCssWidth = cssW;
+    state.streamCssHeight = cssH;
+    state.streamScale = dpr;
+    state.streamFrameWidth = Math.max(1, Math.round(Number(n.capture && n.capture.width) || cssW * dpr));
+    state.streamFrameHeight = Math.max(1, Math.round(Number(n.capture && n.capture.height) || cssH * dpr));
+    state.streamDraw = null;
+    resizeStreamSurface(cssW, cssH);
+    showLiveSurface('native-capture', false);
+}
+
+function nativePercentile(values, fraction) {
+    if (!values || !values.length) return 0;
+    const sorted = values.slice().sort(function (a, b) { return a - b; });
+    return sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * fraction))];
+}
+
+function startNativeFrameMetrics() {
+    const n = state.native;
+    const video = streamVideoElement();
+    if (!n || n.metricsStarted || !video) return;
+    n.metricsStarted = true;
+    if (typeof video.requestVideoFrameCallback === 'function') {
+        const onFrame = function (now) {
+            if (!n.metricsStarted || n.failed || n.stopping) return;
+            n.presentedWindow.push(now);
+            while (n.presentedWindow.length && now - n.presentedWindow[0] > 1000) {
+                n.presentedWindow.shift();
+            }
+            if (n.lastPresentedAt) {
+                n.frameTimes.push(now - n.lastPresentedAt);
+                if (n.frameTimes.length > 240) n.frameTimes.shift();
+            }
+            n.lastPresentedAt = now;
+            if (n.lastInputAt) {
+                n.lastInputToPresentMs = Math.max(0, now - n.lastInputAt);
+                n.lastInputAt = 0;
+            }
+            video.requestVideoFrameCallback(onFrame);
+        };
+        try { video.requestVideoFrameCallback(onFrame); } catch (e) {}
+    }
+    n.statsTimer = setInterval(updateNativeStatsSnapshot, 1000);
+}
+
+async function updateNativeStatsSnapshot() {
+    const n = state.native;
+    if (!n || n.failed || n.stopping) return;
+    const pc = n.pc;
+    if (!pc) return;
+    let inbound = null;
+    let pair = null;
+    try {
+        const report = await pc.getStats();
+        report.forEach(function (item) {
+            if (item.type === 'inbound-rtp'
+                && (item.kind === 'video' || item.mediaType === 'video')) inbound = item;
+            if (item.type === 'candidate-pair'
+                && (item.nominated || item.selected) && !item.isRemote) pair = item;
+        });
+    } catch (e) {}
+    const controller = n.controllerStats || {};
+    const deltas = n.frameTimes.slice();
+    const avg = deltas.length ? deltas.reduce(function (a, b) { return a + b; }, 0) / deltas.length : 0;
+    let quality = {};
+    try { quality = streamVideoElement().getVideoPlaybackQuality() || {}; } catch (e) {}
+    const video = streamVideoElement();
+    const track = video && video.srcObject && video.srcObject.getVideoTracks
+        ? video.srcObject.getVideoTracks()[0] : null;
+    let settings = {};
+    try { settings = track ? (track.getSettings() || {}) : {}; } catch (e) {}
+    const stats = {
+        lane: 'chrome-native',
+        sessionId: state.sessionId || '',
+        cssWidth: state.streamCssWidth || 0,
+        cssHeight: state.streamCssHeight || 0,
+        dpr: Number(window.devicePixelRatio) || 1,
+        captureWidth: Number(settings.width) || Number(n.capture && n.capture.width) || 0,
+        captureHeight: Number(settings.height) || Number(n.capture && n.capture.height) || 0,
+        captureFrameRate: Number(settings.frameRate) || Number(n.capture && n.capture.frameRate) || 0,
+        presentedFps: n.presentedWindow.length,
+        frameTimeAvgMs: Number(avg.toFixed(2)),
+        frameTimeP95Ms: Number(nativePercentile(deltas, .95).toFixed(2)),
+        frameTimeMaxMs: Number(Math.max(0, ...deltas).toFixed(2)),
+        decodedFps: inbound ? Number(inbound.framesPerSecond || 0) : 0,
+        framesDecoded: inbound ? Number(inbound.framesDecoded || 0) : 0,
+        framesDropped: inbound ? Number(inbound.framesDropped || 0) : 0,
+        packetsLost: inbound ? Number(inbound.packetsLost || 0) : 0,
+        jitterMs: inbound ? Number(((inbound.jitter || 0) * 1000).toFixed(2)) : 0,
+        rttMs: Number((((pair && pair.currentRoundTripTime) || controller.rtt || 0) * 1000).toFixed(2)),
+        codec: controller.codec || '',
+        encoder: controller.encoderImplementation || '',
+        encodedFps: Number(controller.framesPerSecond || 0),
+        framesEncoded: Number(controller.framesEncoded || 0),
+        qualityLimitationReason: controller.qualityLimitationReason || '',
+        bitrate: Number(controller.targetBitrate || 0),
+        availableOutgoingBitrate: Number(controller.availableOutgoingBitrate || 0),
+        nackCount: Number(controller.nackCount || 0),
+        pliCount: Number(controller.pliCount || 0),
+        firCount: Number(controller.firCount || 0),
+        peerState: n.peerState,
+        iceState: pc.iceConnectionState || '',
+        playbackDroppedFrames: Number(quality.droppedVideoFrames || 0),
+        playbackTotalFrames: Number(quality.totalVideoFrames || 0),
+        inputToPresentMs: Number(n.lastInputToPresentMs || 0),
+        lastError: n.lastError || ''
+    };
+    n.stats = stats;
+    try {
+        window.__FIXI_STREAM_STATS__ = stats;
+        window.__FIXI_STREAM_LANE__ = 'chrome-native';
+    } catch (e) {}
+    const now = Date.now();
+    if (now - n.lastStatsLog >= 5000) {
+        n.lastStatsLog = now;
+        dlog('[NATIVE] stats', stats);
+    }
+}
+
+async function startNativePeer() {
+    const n = state.native;
+    if (typeof RTCPeerConnection === 'undefined') {
+        n.lastError = 'RTCPeerConnection is unavailable in this viewer';
+        fallbackToServerWebRTC('no-rtcpeerconnection');
+        return;
+    }
+    closeNativePeer();
+    n.connecting = true;
+    n.hasTrack = false;
+    n.peerState = 'connecting';
+    const generation = n.generation;
+    const pc = new RTCPeerConnection({
+        iceServers: n.iceServers || [],
+        iceCandidatePoolSize: 4
+    });
+    n.pc = pc;
+    n.offerSent = false;
+    n.pendingLocalIce = [];
+    n.pendingRemoteIce = [];
+    // ICE can remain in "checking" forever without ever firing failed. Bound
+    // negotiation so a silent controller/peer failure still reaches fallback.
+    clearNativeTimer('firstFrameTimer');
+    n.firstFrameTimer = setTimeout(function () {
+        n.firstFrameTimer = null;
+        if (n.pc !== pc || n.generation !== generation || n.failed || n.stopping) return;
+        if (n.connected || n.hasTrack) return;
+        n.lastError = 'native WebRTC negotiation timed out';
+        fallbackToServerWebRTC('negotiation-timeout');
+    }, 15000);
+
+    pc.onicecandidate = function (event) {
+        if (n.pc !== pc) return;
+        const candidate = event.candidate ? event.candidate.toJSON() : null;
+        if (!n.offerSent) {
+            n.pendingLocalIce.push(candidate);
+            return;
+        }
+        try { send({type: 'native_webrtc_ice_candidate', candidate: candidate}); } catch (e) {}
+    };
+    pc.ontrack = function (event) {
+        if (n.pc !== pc) return;
+        const video = streamVideoElement();
+        if (!video) return;
+        try {
+            const receiver = event.receiver;
+            try {
+                if (receiver && 'jitterBufferTarget' in receiver) receiver.jitterBufferTarget = 50;
+                else if (receiver && 'playoutDelayHint' in receiver) receiver.playoutDelayHint = 0.05;
+            } catch (e) {}
+            video.srcObject = event.streams && event.streams[0]
+                ? event.streams[0]
+                : new MediaStream([event.track]);
+            const played = video.play();
+            if (played && played.catch) played.catch(function () {});
+            n.active = true;
+            n.starting = false;
+            n.hasTrack = true;
+            clearNativeTimer('startTimer');
+            clearNativeTimer('firstFrameTimer');
+            try { window.__FIXI_STREAM_LANE__ = 'chrome-native'; } catch (e) {}
+            updateStreamGeometryFromNative();
+            startVideoPresentation();
+            startNativeFrameMetrics();
+            showLiveSurface('native-webrtc', false);
+        } catch (e) {
+            n.lastError = 'native video attach failed: ' + e;
+            fallbackToServerWebRTC('track-attach');
+        }
+    };
+    pc.onconnectionstatechange = function () {
+        if (n.pc !== pc) return;
+        const st = pc.connectionState;
+        n.peerState = st;
+        if (st === 'connected' || st === 'completed') {
+            n.connected = true;
+            n.connecting = false;
+            n.active = true;
+            n.starting = false;
+            n.everConnected = true;
+            n.lastError = '';
+            if (!n.restarting) clearNativeTimer('fallbackTimer');
+            // A connected peer with no track is still a broken lane (for
+            // example a controller that lost its capture during a tab
+            // switch). Keep a bounded watchdog until ontrack arrives.
+            if (n.hasTrack) {
+                clearNativeTimer('startTimer');
+                clearNativeTimer('firstFrameTimer');
+            } else {
+                clearNativeTimer('firstFrameTimer');
+                n.firstFrameTimer = setTimeout(function () {
+                    n.firstFrameTimer = null;
+                    if (n.pc !== pc || n.failed || n.stopping || n.hasTrack) return;
+                    n.lastError = 'native WebRTC connected but no video track arrived';
+                    fallbackToServerWebRTC('no-native-track');
+                }, 8000);
+            }
+            try { window.__FIXI_STREAM_LANE__ = 'chrome-native'; } catch (e) {}
+            startNativeFrameMetrics();
+            showLiveSurface('native-webrtc', false);
+            dlog('[NATIVE] direct WebRTC connected');
+        } else if (st === 'failed') {
+            n.connected = false;
+            n.connecting = false;
+            n.lastError = 'native WebRTC connection failed';
+            if (n.restarting) {
+                scheduleNativeFallback(12000);
+            } else {
+                fallbackToServerWebRTC('peer-failed');
+            }
+        } else if (st === 'disconnected') {
+            n.connected = false;
+            scheduleNativeFallback(n.restarting ? 12000 : 2500);
+        } else if (st === 'closed') {
+            n.connected = false;
+            n.connecting = false;
+            if (n.restarting) {
+                scheduleNativeFallback(12000);
+            } else if (!n.stopping && !n.failed && n.active) {
+                n.lastError = 'native WebRTC connection closed';
+                fallbackToServerWebRTC('peer-closed');
+            }
+        }
+    };
+    pc.oniceconnectionstatechange = function () {
+        if (n.pc !== pc) return;
+        dlog('[NATIVE] ICE', pc.iceConnectionState);
+        if (pc.iceConnectionState === 'failed') {
+            n.lastError = 'native ICE failed';
+            if (n.restarting) {
+                scheduleNativeFallback(12000);
+            } else {
+                fallbackToServerWebRTC('ice-failed');
+            }
+        }
+    };
+
+    try {
+        pc.addTransceiver('video', {direction: 'recvonly'});
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+        // A reconnect/fallback can close this peer while the async offer is
+        // being built. Never flush that stale offer or a new peer's queued ICE
+        // onto the replacement socket.
+        if (n.pc !== pc || n.generation !== generation || n.failed || n.stopping) return;
+        send({
+            type: 'native_webrtc_offer',
+            sdp: pc.localDescription ? pc.localDescription.sdp : offer.sdp,
+            sdp_type: pc.localDescription ? pc.localDescription.type : 'offer',
+            codec: n.options.codec || 'default'
+        });
+        n.offerSent = true;
+        const queued = n.pendingLocalIce.splice(0);
+        for (const candidate of queued) {
+            try { send({type: 'native_webrtc_ice_candidate', candidate: candidate}); } catch (e) {}
+        }
+    } catch (e) {
+        if (n.pc !== pc || n.generation !== generation) return;
+        n.lastError = 'native offer failed: ' + e;
+        fallbackToServerWebRTC('offer-failed');
+    }
+}
+
+function scheduleNativeFallback(delayMs) {
+    const n = state.native;
+    if (!n || n.failed || n.stopping || n.fallbackTimer) return;
+    let wait = Math.max(250, Number(delayMs) || 2500);
+    // During an intentional server re-acquire the old peer is expected to
+    // disconnect. The status watchdog already covers this case.
+    if (n.restarting) wait = Math.max(wait, 12000);
+    n.fallbackTimer = setTimeout(function () {
+        n.fallbackTimer = null;
+        if (n.failed || n.stopping || n.connected) return;
+        n.lastError = n.lastError || 'native WebRTC disconnected';
+        fallbackToServerWebRTC('disconnect-timeout');
+    }, wait);
+}
+
+function fallbackToServerWebRTC(reason) {
+    const n = state.native;
+    if (!n || n.failed) return;
+    n.failed = true;
+    n.stopping = true;
+    n.starting = false;
+    n.restarting = false;
+    n.active = false;
+    n.connected = false;
+    n.connecting = false;
+    n.generation += 1;
+    clearNativeTimers();
+    closeNativePeer();
+    n.metricsStarted = false;
+    n.lastError = n.lastError || reason || 'native capture unavailable';
+    dlog('[NATIVE] falling back to server WebRTC/WS', n.lastError);
+    try { stopWebRTC(true); } catch (e) {}
+    // Stop a half-started/restarting native lane so it cannot keep the
+    // server encoder stopped after the viewer has fallen back.
+    try {
+        if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+            send({type: 'native_capture_stop', reason: reason || 'client-fallback'});
+        }
+    } catch (e) {}
+    state.rtc.enabled = true;
+    try { window.__FIXI_STREAM_LANE__ = 'server-webrtc'; } catch (e) {}
+    const ready = n.deferredWebRTCReady;
+    n.deferredWebRTCReady = null;
+    if (ready) {
+        handleWebRTCReady(ready).catch(function () {});
+    } else if (n.sawServerWebRTCReady) {
+        // The resume loop normally sends a fresh webrtc_ready. If it raced
+        // with the error, start the normal path directly and let the existing
+        // webrtc_error/retry logic cover a not-yet-ready streamer.
+        scheduleWebRTCRetry(900);
+    }
+}
+
+async function flushNativeRemoteIce(pc, generation) {
+    const n = state.native;
+    if (!pc || n.pc !== pc || n.generation !== generation || !pc.remoteDescription) return;
+    const queued = n.pendingRemoteIce.splice(0);
+    for (const candidate of queued) {
+        if (n.pc !== pc || n.generation !== generation || n.failed || n.stopping) return;
+        try { await pc.addIceCandidate(new RTCIceCandidate(candidate)); } catch (e) {}
+    }
+}
+
+async function handleNativeCaptureReady(message) {
+    const n = state.native;
+    if (!n) return;
+    if (n.failed || n.stopping) {
+        // A late ready from a start that timed out must not leave the server
+        // encoder stopped while this viewer is on the fallback path.
+        try { send({type: 'native_capture_stop', reason: 'late-ready'}); } catch (e) {}
+        return;
+    }
+    n.decided = true;
+    n.available = true;
+    n.starting = false;
+    n.restarting = false;
+    n.active = true;
+    n.lastError = '';
+    clearNativeTimer('startTimer');
+    clearNativeTimer('fallbackTimer');
+    if (Array.isArray(message.ice_servers) && message.ice_servers.length) {
+        n.iceServers = message.ice_servers;
+    } else if (Array.isArray(message.iceServers) && message.iceServers.length) {
+        n.iceServers = message.iceServers;
+    }
+    if (message.capture) n.capture = message.capture;
+    updateStreamGeometryFromNative();
+    await startNativePeer();
+}
+
+function handleNativeCaptureStatus(message) {
+    const n = state.native;
+    if (!n || !message) return;
+    n.status = message.message || message.stage || n.status;
+    dlog('[NATIVE] status', n.status);
+    if (message.stage === 'restarting') {
+        // The server is re-acquiring the track for a tab switch/track-ended
+        // event. Hold the current peer through that intentional churn, but
+        // keep a bounded watchdog in case the re-acquire never completes.
+        n.restarting = true;
+        clearNativeTimer('fallbackTimer');
+        clearNativeTimer('firstFrameTimer');
+        n.fallbackTimer = setTimeout(function () {
+            n.fallbackTimer = null;
+            if (!n.restarting || n.failed || n.stopping) return;
+            n.lastError = 'native capture re-acquire timed out';
+            fallbackToServerWebRTC('restart-timeout');
+        }, 15000);
+        return;
+    }
+    // A stop not initiated by this client (admin/session cleanup) still has
+    // to restore video through the normal server path.
+    if (message.stage === 'stopped' && n.active && !n.failed && !n.stopping) {
+        n.restarting = false;
+        n.lastError = 'native capture was stopped by the server';
+        fallbackToServerWebRTC('server-stopped');
+    }
+}
+
+function handleNativeCaptureError(message) {
+    const n = state.native;
+    if (!n || n.failed || n.stopping) return;
+    // Errors that arrive before this socket has even made its native
+    // decision belong to the previous connection's queued signaling.
+    if (!n.decided || (!n.starting && !n.active && !n.connected)) return;
+    n.lastError = (message && message.message) || 'native capture failed';
+    fallbackToServerWebRTC('native-error');
+}
+
+async function handleNativeWebRTCAnswer(message) {
+    const n = state.native;
+    const pc = n.pc;
+    if (!pc || !message || !message.sdp || n.failed || n.stopping) return;
+    const generation = n.generation;
+    try {
+        await pc.setRemoteDescription(new RTCSessionDescription({
+            type: message.sdp_type || message.sdpType || 'answer',
+            sdp: message.sdp
+        }));
+        if (n.pc !== pc || n.generation !== generation || n.failed || n.stopping) return;
+        await flushNativeRemoteIce(pc, generation);
+    } catch (e) {
+        if (n.pc !== pc || n.generation !== generation || n.failed || n.stopping) return;
+        n.lastError = 'native answer failed: ' + e;
+        fallbackToServerWebRTC('answer-failed');
+    }
+}
+
+async function handleNativeRemoteIce(message) {
+    const n = state.native;
+    const pc = n.pc;
+    if (!pc || !message || n.failed || n.stopping) return;
+    const candidate = message.candidate;
+    if (candidate === null || candidate === undefined) return;
+    if (!pc.remoteDescription) {
+        n.pendingRemoteIce.push(candidate);
+        return;
+    }
+    try {
+        await pc.addIceCandidate(new RTCIceCandidate(candidate));
+    } catch (e) {
+        dlog('[NATIVE] remote ICE failed', e);
+    }
+}
+
+function handleNativeCaptureStats(message) {
+    const n = state.native;
+    if (!n || !message || !message.stats) return;
+    n.controllerStats = message.stats;
+    if (message.stats.track && message.stats.track.width) {
+        n.capture = Object.assign({}, n.capture || {}, message.stats.track);
+    }
+}
+
+function handleNativeCapturePeerState(message) {
+    const n = state.native;
+    if (!n || !message || n.failed || n.stopping) return;
+    const st = message.state || '';
+    n.controllerPeerState = st;
+    if (st === 'failed') {
+        n.lastError = 'Chrome controller peer failed';
+        if (n.restarting) {
+            scheduleNativeFallback(12000);
+        } else {
+            fallbackToServerWebRTC('controller-peer-failed');
+        }
+    } else if (st === 'disconnected') {
+        scheduleNativeFallback(n.restarting ? 12000 : 2500);
+    } else if (st === 'connected' || st === 'completed') {
+        if (!n.restarting) clearNativeTimer('fallbackTimer');
+    }
+}
+
+function handleNativeAvailability(message) {
+    const n = state.native;
+    if (!n) return;
+    n.preferred = nativeCaptureRequested();
+    n.decided = true;
+    n.available = !!(message && message.native_capture_available === true
+        && n.preferred && typeof RTCPeerConnection !== 'undefined');
+    const nativeActiveOnServer = !!(message && message.native_capture_active === true);
+    if (n.available && !n.failed) {
+        startNativeCapture('session_info');
+        return;
+    }
+    // A reconnect with ?native=0 (or a browser without RTCPeerConnection) can
+    // find the previous socket's native track still running on the server.
+    // Explicitly stop it, otherwise the server encoder stays shut down while
+    // this client is waiting for the normal WebRTC/WS path.
+    if (nativeActiveOnServer && !n.failed) {
+        n.stopping = true;
+        try {
+            if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+                send({
+                    type: 'native_capture_stop',
+                    reason: n.preferred ? 'viewer-webrtc-unavailable' : 'native-disabled'
+                });
+            }
+        } catch (e) {}
+    }
+    // Server has no native lane (or the operator disabled it): release the
+    // deferred normal WebRTC offer immediately. A server-side stop resumes the
+    // pipeline asynchronously, so also arm the normal retry watchdog.
+    const ready = n.deferredWebRTCReady;
+    n.deferredWebRTCReady = null;
+    if (ready && !n.failed) {
+        handleWebRTCReady(ready).catch(function () {});
+    } else if (nativeActiveOnServer && !n.failed) {
+        state.rtc.enabled = true;
+        scheduleWebRTCRetry(900);
     }
 }
 
@@ -7378,6 +8135,10 @@ function initStreamInputHandlers() {
                 state.consecutiveFailures = 0;
                 state.isSessionActive = true;
                 state.isUserPresent = true;
+                // A fresh socket is a fresh native-lane decision. Existing
+                // Chrome capture may be reused by the server, but the peer
+                // and any fallback state from the old socket must not leak.
+                resetNativeTransportForConnection();
 
                 const dpr = window.devicePixelRatio || 1;
                 const _srvVp = viewportForServer();
@@ -10119,6 +10880,12 @@ function initStreamInputHandlers() {
                         if (message.is_desktop_mode !== undefined) {
                             state.isDesktopMode = message.is_desktop_mode;
                         }
+                        // Chrome-native capture is the preferred lane for the
+                        // production client. The server advertises whether its
+                        // automation Chrome was launched with capture support;
+                        // an old/unsupported server simply keeps the normal
+                        // WebRTC/WS path.
+                        handleNativeAvailability(message);
                         break;
                     // --- New stability-driven sync messages ----------------
                     case 'page_transition':
@@ -10256,6 +11023,31 @@ function initStreamInputHandlers() {
                         break;
                     case 'stream_meta':
                         updateStreamMeta(message);
+                        break;
+                    // ---- Chrome-native capture / direct WebRTC -------
+                    case 'native_capture_status':
+                        handleNativeCaptureStatus(message);
+                        break;
+                    case 'native_capture_ready':
+                        handleNativeCaptureReady(message).catch(function (e) {
+                            state.native.lastError = 'native ready failed: ' + e;
+                            fallbackToServerWebRTC('ready-handler');
+                        });
+                        break;
+                    case 'native_capture_error':
+                        handleNativeCaptureError(message);
+                        break;
+                    case 'native_capture_stats':
+                        handleNativeCaptureStats(message);
+                        break;
+                    case 'native_webrtc_answer':
+                        handleNativeWebRTCAnswer(message).catch(function () {});
+                        break;
+                    case 'native_webrtc_ice_candidate':
+                        handleNativeRemoteIce(message).catch(function () {});
+                        break;
+                    case 'native_capture_peer_state':
+                        handleNativeCapturePeerState(message);
                         break;
                     case 'webrtc_ready':
                         handleWebRTCReady(message).catch(function () {});
@@ -14943,6 +15735,11 @@ function stripDeadMirrorNodes(root) {
             }
 
             function send(data) {
+                try {
+                    if (data && data.type === 'input' && state.native && state.native.connected) {
+                        state.native.lastInputAt = performance.now();
+                    }
+                } catch (e) {}
                 const payload = JSON.stringify(data);
                 if (state.ws && state.ws.readyState === WebSocket.OPEN) {
                     try {
@@ -14966,6 +15763,7 @@ function stripDeadMirrorNodes(root) {
 
             function cleanup() {
                 stopStreamKinetic();
+                stopNativeClient(true);
                 stopWebRTC(true);
                 if (state.reconnectTimer) {
                     clearTimeout(state.reconnectTimer);

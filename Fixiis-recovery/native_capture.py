@@ -91,6 +91,10 @@ class NativeCaptureBridge:
         self.last_stats: Dict[str, Any] = {}
         self.last_error: str = ""
         self.last_options: Dict[str, Any] = {}
+        # Identity of the content target currently captured. A reconnect can
+        # reuse the live track only when the active tab is still the same.
+        self.capture_target_id: Optional[str] = None
+        self.ice_servers: list = []
         self._last_stats_log: float = 0.0
         self.lock = asyncio.Lock()
 

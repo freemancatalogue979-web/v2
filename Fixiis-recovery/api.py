@@ -11896,6 +11896,12 @@ async def websocket_endpoint(websocket: WebSocket):
             )
         except Exception:
             _site_icon = ""
+        try:
+            from native_capture import native_capture_enabled
+            _native_available = bool(native_capture_enabled())
+        except Exception:
+            _native_available = False
+        _native_bridge = getattr(session, "_native_bridge", None)
         await websocket.send_json({
             "type": "session_info",
             "session_id": session_id,
@@ -11907,15 +11913,50 @@ async def websocket_endpoint(websocket: WebSocket):
             "is_desktop_mode": is_desktop_mode,
             "gpu_mode": session_manager.config.use_gpu if session_manager else False,
             "gpu_id": session.gpu_id if hasattr(session, 'gpu_id') else 0,
+            # Production client lane selection: prefer Chrome's native
+            # capture/encode when the automation browser supports it, then
+            # fall back to the existing server WebRTC and WS-binary paths.
+            "native_capture_available": _native_available,
+            "native_capture_active": bool(
+                _native_bridge is not None
+                and getattr(_native_bridge, "capturing", False)
+            ),
         })
         logger.debug("[WS] session_info sent to client: session_id=%s user_id=%s url=%s", session_id, user_id, url)
         # NOTE: Workflow links are handled EARLY before browser creation (pure LPV WS).
         # This fallback is removed per user request: workflow links must NOT open a browser via session_manager.
         # If a workflow link somehow reaches here (e.g. is_hidden or workflow not found), it will be treated as normal streaming.
 
-        async def _start_native_capture_task(payload: Dict[str, Any]) -> None:
-            """Run capture acquisition off the input loop, then advertise it."""
+        async def _start_native_capture_task(payload: Dict[str, Any],
+                                             native_generation: int) -> None:
+            """Run capture acquisition off the input loop, then advertise it.
+
+            ``native_generation`` is sampled when the request is received.  A
+            stop received while this task is queued/running advances the
+            session generation and makes this start a no-op, so it cannot
+            re-open Chrome capture behind the fallback's back.
+            """
             try:
+                if not _session_connection_is_current():
+                    return
+                # A stop command may already have reserved a newer generation
+                # but still be closing the controller page. Wait for that
+                # cleanup before deciding whether this start is still valid.
+                stop_task = getattr(session, "_native_stop_task", None)
+                if stop_task is not None and not stop_task.done():
+                    try:
+                        await asyncio.wait_for(
+                            asyncio.shield(stop_task), timeout=10.0
+                        )
+                    except asyncio.TimeoutError:
+                        logger.warning(
+                            "[NATIVE-CAPTURE] timed out waiting for stop cleanup"
+                        )
+                        return
+                    except Exception:
+                        pass
+                if native_generation != getattr(session, "_native_generation", 0):
+                    return
                 await websocket.send_json({
                     "type": "native_capture_status",
                     "stage": "starting",
@@ -11924,7 +11965,16 @@ async def websocket_endpoint(websocket: WebSocket):
                 result = await session.start_native_capture(
                     viewer_ws=websocket,
                     options=dict(payload or {}),
+                    viewer_generation=connection_generation,
+                    expected_native_generation=native_generation,
                 )
+                # A reconnect may have replaced this socket while Chrome was
+                # acquiring the track. The new socket will send its own start
+                # and reuse the live track; do not let this old task drive it.
+                if not _session_connection_is_current():
+                    return
+                if native_generation != getattr(session, "_native_generation", 0):
+                    return
                 await websocket.send_json({
                     "type": "native_capture_ready",
                     "session_id": session_id,
@@ -11935,6 +11985,10 @@ async def websocket_endpoint(websocket: WebSocket):
                 logger.warning(
                     "[NATIVE-CAPTURE] start failed for %s: %s", session_id, exc
                 )
+                if not _session_connection_is_current():
+                    return
+                if native_generation != getattr(session, "_native_generation", 0):
+                    return
                 try:
                     await websocket.send_json({
                         "type": "native_capture_error",
@@ -12219,7 +12273,15 @@ async def websocket_endpoint(websocket: WebSocket):
 
                 # ---- Chrome-native capture trial (isolated from aiortc) ----
                 elif msg_type == 'native_capture_start':
-                    asyncio.create_task(_start_native_capture_task(message))
+                    # Sample the epoch synchronously, in message order.  If a
+                    # native_capture_stop follows, this queued start is stale
+                    # even if its task has not run yet.
+                    _native_generation = int(
+                        getattr(session, "_native_generation", 0) or 0
+                    )
+                    asyncio.create_task(
+                        _start_native_capture_task(message, _native_generation)
+                    )
 
                 elif msg_type == 'native_webrtc_offer':
                     try:
@@ -12252,9 +12314,34 @@ async def websocket_endpoint(websocket: WebSocket):
                         )
 
                 elif msg_type == 'native_capture_stop':
-                    async def _stop_native_task():
+                    # Reserve the generation synchronously, in message order.
+                    # A start received after this point must wait for the stop
+                    # task and then run against the new generation; a start
+                    # received before it is stale even if its task runs later.
+                    _stop_generation = int(
+                        getattr(session, "_native_generation", 0) or 0
+                    ) + 1
+                    session._native_generation = _stop_generation
+                    _previous_stop = getattr(session, "_native_stop_task", None)
+
+                    async def _stop_native_task(previous_stop=_previous_stop):
+                        if previous_stop is not None and not previous_stop.done():
+                            try:
+                                await asyncio.wait_for(
+                                    asyncio.shield(previous_stop), timeout=10.0
+                                )
+                            except asyncio.TimeoutError:
+                                logger.warning(
+                                    "[NATIVE-CAPTURE] previous stop still running"
+                                )
+                            except Exception:
+                                pass
                         try:
-                            await session.stop_native_capture()
+                            # The generation was reserved above so queued
+                            # starts and restarts observe the stop immediately.
+                            await session.stop_native_capture(
+                                advance_generation=False
+                            )
                         except Exception:
                             logger.debug(
                                 "[NATIVE-CAPTURE] stop failed", exc_info=True
@@ -12267,7 +12354,9 @@ async def websocket_endpoint(websocket: WebSocket):
                             })
                         except Exception:
                             pass
-                    asyncio.create_task(_stop_native_task())
+                    session._native_stop_task = asyncio.create_task(
+                        _stop_native_task()
+                    )
 
                 elif msg_type == 'native_capture_client_state':
                     logger.debug(
