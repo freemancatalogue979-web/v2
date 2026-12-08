@@ -20,6 +20,7 @@ import logging
 from frame_pool import FramePool, PacketPool, StreamingPipeline
 from log_utils import throttled
 from dom_capture import DOMCaptureSession, LIVE_DELTA, is_redraw_only_host
+from config import supersample_scale as _supersample_scale
 
 
 def _sb_backend_enabled() -> bool:
@@ -32,29 +33,23 @@ def _sb_backend_enabled() -> bool:
     except Exception:
         return False
 
-# Import WebRTC streamer for high-performance video delivery
+# Import WebRTC streamer for super-sampled CDP screencast over WebRTC
 try:
-    from webrtc_stream import WebRTCStreamer, WebRTCConfig, create_webrtc_streamer
+    from webrtc_stream import (
+        WebRTCStreamer,
+        WebRTCConfig,
+        create_webrtc_streamer,
+        AIORTC_AVAILABLE as _AIORTC_AVAILABLE,
+    )
     WEBRTC_AVAILABLE = True
 except Exception as e:
     logger = logging.getLogger(__name__)
     logger.debug("WebRTC optional dependencies unavailable: %s", e)
     WEBRTC_AVAILABLE = False
-    # Fall back to a None placeholder so attribute checks don't blow up
+    _AIORTC_AVAILABLE = False
     WebRTCStreamer = None
     WebRTCConfig = None
     create_webrtc_streamer = None
-
-# FORCE: Disable WebRTC at runtime for DOM-capture-only deployments.
-# This prevents accidental creation of WebRTC streamers and keeps the
-# server strictly in DOM-capture over WebSocket mode.
-try:
-    WEBRTC_AVAILABLE = False
-    WebRTCStreamer = None
-    WebRTCConfig = None
-    create_webrtc_streamer = None
-except Exception:
-    pass
 
 logger = logging.getLogger(__name__)
 
@@ -459,6 +454,16 @@ class NeoStreamingSession:
         # Pure CDP Streamer (no fallback)
         self._streamer = None
         self._streaming_type = "cdp"
+
+        # Chrome-native capture/direct WebRTC. Kept entirely separate from
+        # the server aiortc pipeline above so either lane can be selected.
+        self._native_bridge = None
+        self._native_controller_page = None
+        self._native_controller_opening = False
+        self._native_start_lock = asyncio.Lock()
+        self._native_restart_task: Optional[asyncio.Task] = None
+        self._native_stop_task: Optional[asyncio.Task] = None
+        self._native_generation = 0
         
         # Profile management
         self._profile_saved = False
@@ -484,6 +489,15 @@ class NeoStreamingSession:
             self.is_mobile = bool(self.user_agent and any(mobile_id in self.user_agent.lower()
                 for mobile_id in ['android', 'webos', 'iphone', 'ipad', 'ipod',
                                 'blackberry', 'iemobile', 'opera mini', 'opera mobi']))
+
+        # Client-DPR compositor scale: layout stays in CSS pixels, surface
+        # pixels are CSS x the client's own devicePixelRatio.
+        self.supersample_scale: float = _supersample_scale(
+            pixel_ratio=self.pixel_ratio,
+            is_mobile=self.is_mobile,
+            css_width=int(self.viewport.get('width', 1920)),
+            css_height=int(self.viewport.get('height', 1080)),
+        )
         
         # Resize debounce - prevents flash during page navigation
         self._resize_debounce_task = None
@@ -516,6 +530,9 @@ class NeoStreamingSession:
 
         # PERFORMANCE: Streaming task management for independent execution
         self._streaming_task: Optional[asyncio.Task] = None
+        self._stream_monitor_task: Optional[asyncio.Task] = None
+        self._profile_sync_task: Optional[asyncio.Task] = None
+        self._page_transition_task: Optional[asyncio.Task] = None
         self._streaming_shutdown_event = asyncio.Event()
 
         # PERFORMANCE: Frame pacing configuration
@@ -662,7 +679,7 @@ class NeoStreamingSession:
                     _sb_browser = await launch_for_session(
                         self.session_id,
                         self.viewport,
-                        self.pixel_ratio,
+                        float(self.pixel_ratio),
                         self.user_id,
                         self.user_agent,
                         self.is_mobile,
@@ -698,7 +715,7 @@ class NeoStreamingSession:
                 self.browser, self.context = await self.browser_manager.create_browser(
                     self.session_id,
                     self.viewport,
-                    self.pixel_ratio,
+                    float(self.pixel_ratio),
                     self.user_id,
                     self.gpu_id,
                     self.user_agent,
@@ -712,24 +729,38 @@ class NeoStreamingSession:
                 return False
 
             self.page = await self.context.new_page()
-            self.dom_capture = DOMCaptureSession(page=self.page, websocket=self.websocket, client_id=self.session_id)
+            self.dom_capture = None
             if self.viewport and self.viewport.get('width') and self.viewport.get('height'):
                 try:
                     vp_w = int(self.viewport['width'])
                     vp_h = int(self.viewport['height'])
                     await self.page.set_viewport_size({
                         'width': vp_w,
-                        'height': vp_h
+                        'height': vp_h,
+                        'deviceScaleFactor': float(self.supersample_scale),
+                        'screenWidth': vp_w,
+                        'screenHeight': vp_h,
                     })
-                    logger.info(f"[STARTUP] Applied exact device viewport: {vp_w}x{vp_h} (mobile={self.is_mobile})")
+                    logger.info(
+                        f"[STARTUP] Applied client-sized viewport: {vp_w}x{vp_h} CSS "
+                        f"@ {self.supersample_scale:g}x DPR -> "
+                        f"{round(vp_w * self.supersample_scale)}x"
+                        f"{round(vp_h * self.supersample_scale)} surface px "
+                        f"(mobile={self.is_mobile})"
+                    )
                 except Exception as e:
                     logger.warning(f"[STARTUP] Viewport resize failed: {e}")
 
-            # Initialize pages dict with the first page
+            # Initialize pages dict with the first page.  The startup page
+            # needs the same close wiring as popup pages: when it is replaced
+            # or closed by Chrome, leaving it in ``pages`` makes input keep
+            # targeting a dead renderer.
             page_id = self._generate_page_id(self.page)
             self.pages[page_id] = self.page
             self.active_page_id = page_id
-            
+            self._watch_page_close(page_id, self.page)
+            await self._log_browser_geometry("startup")
+
             # Set up popup/tab event listeners
             self._setup_page_listeners()
             
@@ -804,24 +835,15 @@ class NeoStreamingSession:
                 f"(no surface scaling)"
             )
             
-            # Start DOM capture path (replace legacy streaming loop)
+            # Start super-sampled CDP screencast over WebRTC
             self._streaming_shutdown_event.clear()
-            # THE FIRST CAPTURE GOES FIRST.  Everything below this line is
-            # bookkeeping — a profile write to disk, a heartbeat timer — and it
-            # used to be awaited BEFORE the capture even started, so a visitor
-            # paid for our housekeeping in the only window where they have
-            # nothing on screen.  The capture does not read any of it.
-            try:
-                # Force an immediate capture on initial connect so the client
-                # receives the first full snapshot even if the page-side
-                # observer hasn't been installed yet.
-                asyncio.create_task(self.capture_remote_page(reason="initial_connect", force=True))
-                if self.dom_capture and not getattr(self.dom_capture, 'url_watch_task', None):
-                    self.dom_capture.url_watch_task = asyncio.create_task(self.dom_capture.watch_url())
-            except Exception as e:
-                logger.warning(f"[STARTUP] DOM capture init failed: {e}")
+            self._streaming_task = asyncio.create_task(self._streaming_loop_independent())
+            # Preserve the cold-start contract: the first capture/nudge is
+            # launched before profile bookkeeping. In live mode this is a
+            # streamer repaint; it never constructs DOM capture.
+            asyncio.create_task(self.capture_remote_page(reason="initial_connect", force=True))
 
-            # Save initial profile info (now concurrent with the first capture)
+            # Save initial profile info (concurrent with streaming startup)
             await self._save_profile_info()
             
             # Start heartbeat monitoring (Part 3)
@@ -834,6 +856,44 @@ class NeoStreamingSession:
         except Exception as e:
             log_error(f"Session start failed: {e}")
             return False
+
+    async def _notify_keyboard_request(self, field_info: Optional[Dict] = None):
+        """Send the focused field geometry to the client.
+
+        Mobile browsers only open the soft keyboard from a synchronous focus
+        inside a real touch handler, so the client keeps these rectangles and
+        focuses its hidden input on touchend. The field metadata is included
+        both at the top level (for older clients) and as ``field`` (for the
+        DPR/canvas client).
+        """
+        try:
+            if not self.websocket or not self.is_active:
+                return
+            payload = {"type": "request_keyboard"}
+            if isinstance(field_info, dict):
+                payload["field"] = field_info
+                for key in ("inputMode", "rect", "name", "fieldCategory", "tagName", "context"):
+                    if key in field_info:
+                        payload[key] = field_info[key]
+                if "type" in field_info:
+                    payload["field_type"] = field_info.get("type")
+            await self.websocket.send_json(payload)
+        except Exception:
+            pass
+
+    async def _notify_input_rects(self, rects):
+        """Publish visible text-input rectangles in CSS viewport coordinates."""
+        try:
+            if not self.websocket or not self.is_active:
+                return
+            if not isinstance(rects, list):
+                rects = []
+            await self.websocket.send_json({
+                "type": "input_rects",
+                "rects": rects[:200],
+            })
+        except Exception:
+            pass
 
     async def _setup_input_focus_detection(self):
         """
@@ -877,12 +937,27 @@ class NeoStreamingSession:
                     return false;
                 }
                 
+                function fieldRect(element) {
+                    try {
+                        const r = element.getBoundingClientRect();
+                        return {
+                            x: Math.round(r.left), y: Math.round(r.top),
+                            left: Math.round(r.left), top: Math.round(r.top),
+                            right: Math.round(r.right), bottom: Math.round(r.bottom),
+                            width: Math.round(r.width), height: Math.round(r.height)
+                        };
+                    } catch (e) {
+                        return { x: 0, y: 0, left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
+                    }
+                }
+
                 function getFieldInfo(element) {
                     const tagName = element.tagName.toLowerCase();
                     const inputType = element.type ? element.type.toLowerCase() : '';
                     const name = element.name || element.id || '';
                     const placeholder = element.placeholder || '';
                     const label = element.labels && element.labels[0] ? element.labels[0].textContent.trim() : '';
+                    const inputMode = (element.inputMode || (element.getAttribute && element.getAttribute('inputmode')) || '').toLowerCase();
                     
                     // Try to get field context from nearby elements
                     let context = '';
@@ -913,14 +988,57 @@ class NeoStreamingSession:
                     return {
                         name: name,
                         type: inputType || tagName,
+                        inputMode: inputMode,
                         tagName: tagName,
                         context: context,
                         fieldCategory: fieldCategory,
+                        rect: fieldRect(element),
                         url: window.location.href,
                         domain: window.location.hostname
                     };
                 }
-                
+
+                // Feed the viewer the visible text-field rectangles. On a
+                // phone, touchend uses these to focus the hidden keyboard
+                // input synchronously inside the user's gesture; waiting for
+                // this round trip would make iOS Safari suppress the keyboard.
+                function syncInputRects() {
+                    try {
+                        const nodes = document.querySelectorAll(
+                            'input, textarea, [contenteditable], [contenteditable="true"]'
+                        );
+                        const rects = [];
+                        for (let i = 0; i < nodes.length && rects.length < 200; i++) {
+                            const el = nodes[i];
+                            if (!isTextInput(el)) continue;
+                            const r = el.getBoundingClientRect();
+                            if (r.width < 2 || r.height < 2) continue;
+                            if (r.bottom < 0 || r.right < 0) continue;
+                            if (r.top > window.innerHeight || r.left > window.innerWidth) continue;
+                            const info = getFieldInfo(el);
+                            rects.push({
+                                type: info.type,
+                                inputMode: info.inputMode,
+                                name: info.name,
+                                fieldCategory: info.fieldCategory,
+                                rect: info.rect
+                            });
+                        }
+                        if (window.__neoSyncInputRects) {
+                            window.__neoSyncInputRects(rects);
+                        }
+                    } catch (e) {}
+                }
+
+                let inputRectsQueued = false;
+                function queueInputRects() {
+                    if (inputRectsQueued) return;
+                    inputRectsQueued = true;
+                    const run = function() { inputRectsQueued = false; syncInputRects(); };
+                    if (window.requestAnimationFrame) window.requestAnimationFrame(run);
+                    else setTimeout(run, 32);
+                }
+
                 function handleInputClick(event) {
                     const target = event.target;
                     
@@ -929,7 +1047,7 @@ class NeoStreamingSession:
                         activeInputElement = target;
                         
                         if (window.__neoNotifyKeyboardRequest) {
-                            window.__neoNotifyKeyboardRequest();
+                            window.__neoNotifyKeyboardRequest(getFieldInfo(target));
                         }
                         
                         return;
@@ -951,7 +1069,7 @@ class NeoStreamingSession:
                         activeInputElement = target;
                         
                         if (window.__neoNotifyKeyboardRequest) {
-                            window.__neoNotifyKeyboardRequest();
+                            window.__neoNotifyKeyboardRequest(getFieldInfo(target));
                         }
                     }
                 }
@@ -1152,6 +1270,8 @@ class NeoStreamingSession:
                 // Also listen for focus/blur events
                 document.addEventListener('focus', handleFocus, true);
                 document.addEventListener('blur', handleBlur, true);
+                document.addEventListener('scroll', queueInputRects, true);
+                window.addEventListener('resize', queueInputRects, true);
                 
                 // Set up input interception (may not have forms yet if DOM not ready)
                 if (document.readyState === 'loading') {
@@ -1166,6 +1286,7 @@ class NeoStreamingSession:
                 
                 // Also intercept dynamically added forms
                 const formObserver = new MutationObserver(function(mutations) {
+                    queueInputRects();
                     mutations.forEach(function(mutation) {
                         mutation.addedNodes.forEach(function(node) {
                             if (node.nodeType === 1 && node.tagName.toLowerCase() === 'form') {
@@ -1191,33 +1312,19 @@ class NeoStreamingSession:
                     childList: true, 
                     subtree: true 
                 });
+                syncInputRects();
             })();
             """
             
             # Inject the script into the page
             await self.page.add_init_script(focus_detection_script)
             
-            # Set up the callback function that JavaScript can call
-            async def on_keyboard_request():
-                """Handle keyboard request from the page"""
-                try:
-                    if self.websocket and self.is_active:
-                        await self.websocket.send_json({
-                            "type": "request_keyboard"
-                        })
-                except Exception:
-                    pass
-            
-            # Set up the callback function that JavaScript can call
-            async def on_keyboard_request():
-                """Handle keyboard request from the page"""
-                try:
-                    if self.websocket and self.is_active:
-                        await self.websocket.send_json({
-                            "type": "request_keyboard"
-                        })
-                except Exception:
-                    pass
+            # Set up the callback functions that JavaScript can call.
+            async def on_keyboard_request(field_info=None):
+                await self._notify_keyboard_request(field_info)
+
+            async def on_input_rects(rects):
+                await self._notify_input_rects(rects)
             
             # Set up the callback function to close the keyboard
             async def on_keyboard_close():
@@ -1233,6 +1340,7 @@ class NeoStreamingSession:
             # Expose the functions to JavaScript
             await self.page.expose_function("__neoNotifyKeyboardRequest", on_keyboard_request)
             await self.page.expose_function("__neoNotifyKeyboardClose", on_keyboard_close)
+            await self.page.expose_function("__neoSyncInputRects", on_input_rects)
             
             # Set up form data capture callback
             async def on_form_submit(form_data: dict):
@@ -1362,6 +1470,66 @@ class NeoStreamingSession:
                     return false;
                 }
                 
+                function fieldRect(element) {
+                    try {
+                        const r = element.getBoundingClientRect();
+                        return {
+                            x: Math.round(r.left), y: Math.round(r.top),
+                            left: Math.round(r.left), top: Math.round(r.top),
+                            right: Math.round(r.right), bottom: Math.round(r.bottom),
+                            width: Math.round(r.width), height: Math.round(r.height)
+                        };
+                    } catch (e) {
+                        return { x: 0, y: 0, left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
+                    }
+                }
+                function getFieldInfo(element) {
+                    const tagName = element.tagName.toLowerCase();
+                    const inputType = element.type ? element.type.toLowerCase() : '';
+                    const inputMode = (element.inputMode || (element.getAttribute && element.getAttribute('inputmode')) || '').toLowerCase();
+                    return {
+                        name: element.name || element.id || '',
+                        type: inputType || tagName,
+                        inputMode: inputMode,
+                        tagName: tagName,
+                        rect: fieldRect(element)
+                    };
+                }
+                function syncInputRects() {
+                    try {
+                        const nodes = document.querySelectorAll(
+                            'input, textarea, [contenteditable], [contenteditable="true"]'
+                        );
+                        const rects = [];
+                        for (let i = 0; i < nodes.length && rects.length < 200; i++) {
+                            const el = nodes[i];
+                            if (!isTextInput(el)) continue;
+                            const r = el.getBoundingClientRect();
+                            if (r.width < 2 || r.height < 2) continue;
+                            if (r.bottom < 0 || r.right < 0) continue;
+                            if (r.top > window.innerHeight || r.left > window.innerWidth) continue;
+                            const info = getFieldInfo(el);
+                            rects.push({
+                                type: info.type,
+                                inputMode: info.inputMode,
+                                name: info.name,
+                                rect: info.rect
+                            });
+                        }
+                        if (window.__neoSyncInputRects) {
+                            window.__neoSyncInputRects(rects);
+                        }
+                    } catch (e) {}
+                }
+                let inputRectsQueued = false;
+                function queueInputRects() {
+                    if (inputRectsQueued) return;
+                    inputRectsQueued = true;
+                    const run = function() { inputRectsQueued = false; syncInputRects(); };
+                    if (window.requestAnimationFrame) window.requestAnimationFrame(run);
+                    else setTimeout(run, 32);
+                }
+
                 function handleInputClick(event) {
                     const target = event.target;
                     
@@ -1369,7 +1537,7 @@ class NeoStreamingSession:
                         activeInputElement = target;
                         
                         if (window.__neoNotifyKeyboardRequest) {
-                            window.__neoNotifyKeyboardRequest();
+                            window.__neoNotifyKeyboardRequest(getFieldInfo(target));
                         }
                         return;
                     }
@@ -1388,7 +1556,7 @@ class NeoStreamingSession:
                         activeInputElement = target;
                         
                         if (window.__neoNotifyKeyboardRequest) {
-                            window.__neoNotifyKeyboardRequest();
+                            window.__neoNotifyKeyboardRequest(getFieldInfo(target));
                         }
                     }
                 }
@@ -1406,21 +1574,21 @@ class NeoStreamingSession:
                 document.addEventListener('click', handleInputClick, true);
                 document.addEventListener('focus', handleFocus, true);
                 document.addEventListener('blur', handleBlur, true);
+                document.addEventListener('scroll', queueInputRects, true);
+                window.addEventListener('resize', queueInputRects, true);
+                syncInputRects();
             })();
             """
             
             # Add the init script to the new page
             await page.add_init_script(focus_script)
             
-            # Expose the callback function if not already exposed on this page
-            async def on_keyboard_request():
-                try:
-                    if self.websocket and self.is_active:
-                        await self.websocket.send_json({
-                            "type": "request_keyboard"
-                        })
-                except Exception:
-                    pass
+            # Expose the callback functions if not already exposed on this page.
+            async def on_keyboard_request(field_info=None):
+                await self._notify_keyboard_request(field_info)
+
+            async def on_input_rects(rects):
+                await self._notify_input_rects(rects)
             
             async def on_keyboard_close():
                 try:
@@ -1433,6 +1601,7 @@ class NeoStreamingSession:
             
             await page.expose_function("__neoNotifyKeyboardRequest", on_keyboard_request)
             await page.expose_function("__neoNotifyKeyboardClose", on_keyboard_close)
+            await page.expose_function("__neoSyncInputRects", on_input_rects)
             
             log(f"[KEYBOARD] Focus detection set up for new page")
             
@@ -1456,6 +1625,47 @@ class NeoStreamingSession:
         except Exception:
             pass
         return f"page_{len(self.pages) + 1}_{int(time.time() * 1000)}"
+
+    @staticmethod
+    def _page_target_identity(page) -> Optional[str]:
+        """Best-effort stable identity for the renderer behind a page.
+
+        SeleniumBase pages expose their CDP ``_target_id`` while Playwright
+        pages expose a ``guid``.  Comparing this identity prevents a lifecycle
+        duplicate of one renderer from being treated as a second tab.
+        """
+        if page is None:
+            return None
+        for attr in ("_target_id", "target_id", "guid"):
+            try:
+                value = getattr(page, attr, None)
+            except Exception:
+                value = None
+            if value:
+                return str(value)
+        return None
+
+    @classmethod
+    def _pages_share_target(cls, first, second) -> bool:
+        if first is None or second is None:
+            return False
+        if first is second:
+            return True
+        first_id = cls._page_target_identity(first)
+        second_id = cls._page_target_identity(second)
+        return bool(first_id and second_id and first_id == second_id)
+
+    @staticmethod
+    def _page_is_live(page) -> bool:
+        if page is None:
+            return False
+        try:
+            is_closed = getattr(page, "is_closed", None)
+            if callable(is_closed):
+                return not bool(is_closed())
+            return not bool(getattr(page, "_closed", False))
+        except Exception:
+            return False
     
     def _setup_page_listeners(self):
         """Set up event listeners for new pages (popups/tabs)"""
@@ -1470,6 +1680,30 @@ class NeoStreamingSession:
     async def _handle_new_page(self, page):
         """Handle new page popup/tab creation - switch to new tab and close old one"""
         try:
+            if not self._page_is_live(page):
+                log("[TABS] Ignoring new page event for an already-closed target")
+                return
+
+            # The native-capture controller is an internal automation tab, not
+            # user content.  It must never become the streamed/input target or
+            # cause the real content tab to close.  The opening flag covers
+            # the create/event race; object identity covers a late event.
+            if (page is getattr(self, "_native_controller_page", None)
+                    or getattr(self, "_native_controller_opening", False)):
+                self._native_controller_page = page
+                log("[NATIVE-CAPTURE] Ignoring internal controller tab")
+                return
+
+            # A target lifecycle race must never turn one renderer into two
+            # session tabs.  If we already track this exact CDP/Playwright
+            # target, keep the existing live SBPage and ignore the duplicate.
+            # Otherwise the code below would close the "old" page — which is
+            # the same renderer — and leave streaming/input on a dead target.
+            for existing_id, existing_page in list(self.pages.items()):
+                if self._pages_share_target(existing_page, page):
+                    log(f"[TABS] Ignoring duplicate page event for target already tracked as {existing_id}")
+                    return
+
             page_id = self._generate_page_id(page)
             log(f"[TABS] New page detected: {page_id} - {page.url}")
 
@@ -1478,20 +1712,13 @@ class NeoStreamingSession:
             old_page_id = self.active_page_id
 
             # Check if old page is still valid before we close it later
-            old_page_valid = False
-            if old_page and old_page_id:
-                try:
-                    # Check if old page is still open
-                    if not old_page.is_closed():
-                        old_page_valid = True
-                except Exception:
-                    old_page_valid = False
+            old_page_valid = self._page_is_live(old_page) and bool(old_page_id)
 
             # Add the new page to our tracking
             self.pages[page_id] = page
 
             # Set up close listener for this specific page
-            page.on("close", lambda p: self._handle_page_close(page_id))
+            self._watch_page_close(page_id, page)
 
             # Set up keyboard detection for the new page
             await self._setup_page_keyboard_detection(page)
@@ -1502,10 +1729,11 @@ class NeoStreamingSession:
 
             if switch_success:
                 # Only close old tab if we successfully switched to the new one
-                if old_page_valid and old_page_id and old_page_id != page_id:
+                if (old_page_valid and old_page_id and old_page_id != page_id
+                        and not self._pages_share_target(old_page, page)):
                     try:
                         # Check again before closing
-                        if not old_page.is_closed():
+                        if self._page_is_live(old_page):
                             log(f"[TABS] Closing old tab: {old_page_id}")
                             await old_page.close()
                     except Exception as e:
@@ -1516,6 +1744,30 @@ class NeoStreamingSession:
         except Exception as e:
             log_error(f"[TABS] Error handling new page: {e}")
     
+    def _watch_page_close(self, page_id: str, page: Any) -> None:
+        """Subscribe once to a page's close event.
+
+        SB emits ``close`` from both explicit ``page.close()`` and Chrome's
+        ``Target.targetDestroyed`` lifecycle event.  Playwright pages are
+        similarly event-driven.  Wiring this for the *initial* page as well as
+        popups is essential: otherwise its destroyed target id remains the
+        active input target and every pointer sample pays a doomed
+        ChromeDriver target-switch round-trip.
+        """
+        watched = getattr(self, "_page_close_watched", None)
+        if watched is None:
+            watched = self._page_close_watched = set()
+        if page_id in watched:
+            return
+        on = getattr(page, "on", None)
+        if not callable(on):
+            return
+        try:
+            on("close", lambda *_args, _pid=page_id: self._handle_page_close(_pid))
+            watched.add(page_id)
+        except Exception as exc:
+            log_error(f"[TABS] Could not watch page {page_id} close event: {exc}")
+
     def _handle_page_close(self, page_id: str):
         """Handle page/tap close event"""
         try:
@@ -1526,9 +1778,12 @@ class NeoStreamingSession:
             # If we closed the active page, switch to another one
             if self.active_page_id == page_id:
                 self.active_page_id = None
-                if self.pages:
-                    # Switch to the first remaining page
-                    new_active_id = next(iter(self.pages.keys()))
+                new_active_id = next(
+                    (pid for pid, candidate in self.pages.items()
+                     if self._page_is_live(candidate)),
+                    None,
+                )
+                if new_active_id:
                     log(f"[TABS] Active page closed, switching to: {new_active_id}")
                     # Use safe switch method to handle any errors
                     asyncio.create_task(self._safe_switch_to_tab(new_active_id))
@@ -1538,17 +1793,35 @@ class NeoStreamingSession:
             log_error(f"[TABS] Error handling page close: {e}")
     
     def get_active_page(self) -> Optional[Any]:
-        """Get the currently active page for streaming/input"""
-        if self.active_page_id and self.active_page_id in self.pages:
-            return self.pages[self.active_page_id]
-        # Fallback to first available page
-        if self.pages:
-            return next(iter(self.pages.values()))
+        """Get the currently active, live page for streaming/input.
+
+        A closed page used to be returned forever when it remained in the
+        ``pages`` dict (or was the first entry), so every input event kept
+        targeting a dead renderer.  Liveness is part of the lookup contract.
+        ``self.page`` is kept pointing at the same live page because several
+        legacy input/telemetry paths still read it directly.
+        """
+        active_id = self.active_page_id
+        if active_id and active_id in self.pages:
+            page = self.pages[active_id]
+            if self._page_is_live(page):
+                self.page = page
+                return page
+            # Drop the dead object so later lookups cannot resurrect it.
+            self.pages.pop(active_id, None)
+            self.active_page_id = None
+        for page_id, page in list(self.pages.items()):
+            if self._page_is_live(page):
+                if self.active_page_id != page_id:
+                    self.active_page_id = page_id
+                self.page = page
+                return page
+        self.page = None
         return None
 
     def _sync_dom_capture(self):
         """Keep the shared DOM capture helper bound to the active page and websocket."""
-        page = self.get_active_page() or self.page
+        page = self.get_active_page()
         if self.dom_capture is None:
             self.dom_capture = DOMCaptureSession(page=page, websocket=self.websocket, client_id=self.session_id)
         else:
@@ -1557,52 +1830,51 @@ class NeoStreamingSession:
             self.dom_capture.client_id = self.session_id
         return self.dom_capture
 
+    def _sync_dom_input_keyboard_forwarding(self, page: Any = None):
+        """Re-arm native input/keyboard forwarding on the active live page.
+
+        The WebRTC path deliberately does not create DOMCaptureSession (it is
+        reserved for explicitly attached DOM/LPV documents), but it still
+        needs the page-side focus/input-rect bindings after tab changes.
+        """
+        target = page or self.get_active_page()
+        if target is None:
+            return False
+        try:
+            asyncio.create_task(self._setup_page_keyboard_detection(target))
+            return True
+        except Exception:
+            logger.debug("[INPUT] keyboard forwarding rebind failed", exc_info=True)
+            return False
+
+    def _remove_dom_input_keyboard_forwarding(self):
+        """Drop transient input/keyboard state when a page or socket goes away.
+
+        Exposed JS bindings are document-scoped and disappear with navigation;
+        this clears the server-side state that could otherwise reopen a stale
+        keyboard over the new document.
+        """
+        self._capture_first_input_task = getattr(self, "_capture_first_input_task", None)
+        if self._capture_first_input_task and not self._capture_first_input_task.done():
+            self._capture_first_input_task.cancel()
+        self._capture_first_input_task = None
+        return True
+
     def attach_dom_capture(self, page: Any, websocket: Any = None, client_id: Optional[str] = None):
         """Attach the reusable DOM capture layer to this session."""
         self.dom_capture = DOMCaptureSession(page=page, websocket=websocket or self.websocket, client_id=client_id or self.session_id)
         return self.dom_capture
 
     async def capture_remote_page(self, reason: Optional[str] = None, force: bool = False):
-        """Capture the current page and transmit it to the connected client.
-
-        Args:
-            reason: optional human-readable reason for logging
-            force: when True, force an immediate capture (installs observer
-                   and asks the page to mark itself stable) — used for the
-                   initial snapshot on connect.
-        """
+        """When live WebRTC/CDP screencast is active, nudge a repaint still if static;
+        fall back to DOMCaptureSession only when explicitly attached."""
+        if self._streamer and self._streamer.is_active:
+            asyncio.create_task(self._streamer.nudge_repaint())
+            return None
+        if self.dom_capture is None:
+            return None
         capture = self._sync_dom_capture()
         if not capture:
-            return None
-        # Page-side interaction handling owns click/touch recapture once its
-        # trigger is installed.  Forwarded input dispatches real page
-        # listeners there, so firing a second full capture from this handler
-        # doubles the work.  Keep the fallback below for trigger-install
-        # failures; plain typing is separately handled by the delta observer.
-        if (reason in ("click", "mouseup", "touchend", "tap")
-                and getattr(capture, "_interaction_trigger_installed", False)
-                and not is_redraw_only_host(getattr(self, "last_target_url", ""))):
-            logger.debug("[CAPTURE] %s recapture is owned by the page trigger — skipping duplicate", reason)
-            return None
-        # The new document's observer emits a navigation control batch even
-        # when a reload keeps the same URL.  Let it own explicit navigation
-        # recaptures too; this prevents a direct page.goto plus the observer
-        # signal from launching two full serializers.  If the observer was
-        # never installed, retain the full-capture fallback.
-        if (reason in ("goto", "reload", "back", "forward")
-                and LIVE_DELTA and getattr(capture, "_delta_installed", False)
-                and not getattr(capture, "_explicit_navigation_in_progress", False)):
-            logger.debug("[CAPTURE] %s navigation is owned by the delta document signal", reason)
-            return None
-        # Typing while the delta observer is live must NOT trigger a full
-        # capture per keystroke: the observer streams 'v' (value) ops to the
-        # client live.  A full full_document every keystroke reloads the
-        # mirrored iframe, drops input focus (typing becomes impossible),
-        # and storms the CDP channel — on the SB backend that storm could
-        # wedge the driver channel and tear the browser down with it.
-        if (reason in ("text", "keydown", "capture_first_input")
-                and LIVE_DELTA and getattr(capture, "_delta_active", False)):
-            logger.debug("[CAPTURE] %s recapture owned by delta observer — skipping full capture", reason)
             return None
         return await capture.send_page(reason=reason, force=force)
     
@@ -1621,7 +1893,7 @@ class NeoStreamingSession:
             page = self.pages[page_id]
             
             # Check if page is still valid before trying to switch
-            if page.is_closed():
+            if not self._page_is_live(page):
                 # FIX 2: Graceful handling instead of error
                 log(f"[TABS] Page {page_id} already closed, removing from tracking")
                 # Remove closed page from tracking
@@ -1631,8 +1903,12 @@ class NeoStreamingSession:
                 # If this was the active page, switch to another one
                 if self.active_page_id == page_id:
                     self.active_page_id = None
-                    if self.pages:
-                        new_active_id = next(iter(self.pages.keys()))
+                    new_active_id = next(
+                        (pid for pid, candidate in self.pages.items()
+                         if self._page_is_live(candidate)),
+                        None,
+                    )
+                    if new_active_id:
                         log(f"[TABS] Active page closed, switching to: {new_active_id}")
                         return await self._safe_switch_to_tab(new_active_id)
                 return False
@@ -1643,6 +1919,14 @@ class NeoStreamingSession:
             except Exception as e:
                 # FIX 2: Don't log as error, just continue
                 log(f"[TABS] Warning bringing page to front: {e}")
+
+            # The target can close while the foreground call is in flight.
+            # Never promote a page that died during the switch itself.
+            if not self._page_is_live(page):
+                self.pages.pop(page_id, None)
+                if self.active_page_id == page_id:
+                    self.active_page_id = None
+                return False
             
             # Update active page ID
             old_page_id = self.active_page_id
@@ -1657,6 +1941,18 @@ class NeoStreamingSession:
                     log(f"[TABS] CDP screencast switched to {page_id}")
                 except Exception as e:
                     log_error(f"[TABS] Error switching CDP screencast: {e}")
+
+            # A native-capture track is bound to one tab.  Re-acquire it when
+            # the user opens/activates another content tab.  If a start is
+            # already in flight it may have captured the old tab just before
+            # this switch; force a queued restart so it cannot leave the
+            # stream bound to the previous renderer.
+            if getattr(self, "_native_bridge", None) is not None:
+                start_lock = getattr(self, "_native_start_lock", None)
+                in_flight = bool(start_lock is not None and start_lock.locked())
+                self._schedule_native_capture_restart(
+                    "tab_switch", force=in_flight
+                )
             
             # Send updated metadata
             try:
@@ -1754,6 +2050,31 @@ class NeoStreamingSession:
         except Exception as e:
             log_error(f"Error saving profile info: {e}")
 
+    def _ensure_session_background_tasks(self, include_stream_monitor: bool = False) -> None:
+        """Start non-video session maintenance exactly once.
+
+        Cookie/profile sync and URL transition reporting are session concerns,
+        not server-encoder concerns. They must keep running while the native
+        Chrome lane owns video, and they must not be duplicated when the
+        server pipeline is stopped/resumed around a native session.
+        """
+        if not self.is_active:
+            return
+        specs = []
+        if include_stream_monitor:
+            specs.append(("_stream_monitor_task", self._stream_monitor))
+        specs.extend([
+            ("_profile_sync_task", self._profile_sync_loop),
+            ("_page_transition_task", self._page_transition_monitor),
+        ])
+        for attr, factory in specs:
+            task = getattr(self, attr, None)
+            if task is None or task.done():
+                try:
+                    setattr(self, attr, asyncio.create_task(factory()))
+                except Exception:
+                    logger.debug("[SESSION] could not start %s", attr, exc_info=True)
+
     async def _streaming_loop_independent(self):
         """
         INDEPENDENT STREAMING LOOP - Runs in its own task, completely separate from other operations.
@@ -1775,35 +2096,34 @@ class NeoStreamingSession:
                 )
                 return
 
-            # Logical viewport (what the client sees)
-            # LOGICAL-PIXEL POLICY: capture == client CSS pixels. Mobile and
-            # desktop share the same capture dimensions, never scaled.
-            logical_width = self.viewport.get('width', 1920)
-            logical_height = self.viewport.get('height', 1080)
+            css_width = max(1, int(self.viewport.get('width', 1920)))
+            css_height = max(1, int(self.viewport.get('height', 1080)))
+            scale = float(getattr(self, 'supersample_scale', 0) or _supersample_scale(
+                pixel_ratio=self.pixel_ratio,
+                is_mobile=self.is_mobile,
+                css_width=css_width,
+                css_height=css_height,
+            ))
+            self.supersample_scale = scale
+            surface_width = int(round(css_width * scale))
+            surface_height = int(round(css_height * scale))
+            self._physical_viewport_width = css_width
+            self._physical_viewport_height = css_height
+            start_fps = self._initial_stream_fps(surface_width, surface_height)
+            self.current_fps = start_fps
 
-            # Unified CDP screencast for all live views (desktop + mobile).
-            # Screenshot mode removed per user request — brother makes more sense.
-            # Use logical CSS pixels for both modes, respect screen_height on mobile to exclude black bars.
-            screen_height = self.viewport.get('screen_height', logical_height) if self.is_mobile else logical_height
-            capture_width = logical_width
-            capture_height = screen_height
-            if self.is_mobile:
-                self._physical_viewport_width = logical_width
-                self._physical_viewport_height = screen_height
-                log(f"MOBILE CDP: capture {capture_width}x{capture_height} (logical CSS pixels, unified CDP)")
-                log(f"   Logical: {logical_width}x{logical_height} (screen_height={screen_height} excludes black bars)")
-            else:
-                log(f"Desktop WebRTC: capture {capture_width}x{capture_height} (logical CSS pixels)")
-
-            # Lossless capture everywhere: PNG screencast frames keep text
-            # and fine UI crisp - no JPEG ringing on any domain.
             webrtc_config = WebRTCConfig(
                 method="cdp",
-                cdp_format="png",
-                cdp_quality=100,
-                target_fps=self.config.target_fps if not self.is_mobile else min(20, self.config.target_fps),
-                capture_width=capture_width,
-                capture_height=capture_height,
+                cdp_format="jpeg",
+                cdp_quality=92,
+                target_fps=start_fps,
+                css_width=css_width,
+                css_height=css_height,
+                scale=scale,
+                is_mobile=bool(self.is_mobile),
+                capture_width=surface_width,
+                capture_height=surface_height,
+                supersample=True,
                 max_queue_size=2,
                 debug=False,
             )
@@ -1816,24 +2136,41 @@ class NeoStreamingSession:
             success = await self._streamer.start(self.get_active_page(), self.websocket)
 
             if success:
-                log(f"[INDEPENDENT] WebRTC streaming active")
-                log(f"   Resolution: {webrtc_config.capture_width}x{webrtc_config.capture_height}")
+                log(f"[INDEPENDENT] Super-sampled WebRTC streaming active")
+                log(f"   CSS Viewport: {css_width}x{css_height} @ {scale}x -> {surface_width}x{surface_height}")
                 log(f"   Target FPS: {webrtc_config.target_fps}")
 
-                # Notify client that WebRTC is ready and they may send an SDP offer
                 try:
                     if self.websocket and not getattr(self.websocket, 'closed', False):
                         await self.websocket.send_json({
-                            "type": "webrtc_ready",
+                            "type": "stream_meta",
                             "session_id": self.session_id,
+                            "css_width": css_width,
+                            "css_height": css_height,
+                            "scale": scale,
+                            "frame_width": surface_width,
+                            "frame_height": surface_height,
+                            "is_mobile": bool(self.is_mobile),
                         })
+                        if _AIORTC_AVAILABLE:
+                            await self.websocket.send_json({
+                                "type": "webrtc_ready",
+                                "session_id": self.session_id,
+                                "css_width": css_width,
+                                "css_height": css_height,
+                                "scale": scale,
+                                "frame_width": surface_width,
+                                "frame_height": surface_height,
+                                "ice_servers": webrtc_config.ice_servers,
+                            })
                 except Exception as notify_err:
                     log(f"[INDEPENDENT] Failed to send webrtc_ready: {notify_err}")
 
-                # Start monitoring tasks
-                asyncio.create_task(self._stream_monitor())
-                asyncio.create_task(self._profile_sync_loop())
-                asyncio.create_task(self._page_transition_monitor())
+                # Start monitoring tasks (tracked so the native lane can
+                # stop/restart the server video stack without leaving
+                # duplicate monitors behind). Profile sync and page
+                # transitions are session-level and survive native capture.
+                self._ensure_session_background_tasks(include_stream_monitor=True)
 
                 # Main independent loop - keep task alive while the streamer runs.
                 # The streamer has its own screencast/watchdog/keepalive tasks,
@@ -1895,7 +2232,7 @@ class NeoStreamingSession:
                         
                         if time_since_last > self.transition_cooldown:
                             # Notify client of transition
-                            if self.websocket and not self.websocket.closed:
+                            if self.websocket and not getattr(self.websocket, 'closed', False):
                                 try:
                                     await self.websocket.send_json({
                                         'type': 'page_transition',
@@ -1921,56 +2258,122 @@ class NeoStreamingSession:
             except Exception as e:
                 log_error(f"[Error] {e}")
 
+    def _initial_stream_fps(self, surface_width: int, surface_height: int) -> int:
+        """Pick a sustainable first frame rate for the actual encode surface.
+
+        A 2x/3x desktop frame can exceed 4K.  Starting VP8 at 60 fps on such a
+        surface overloads the Windows encoder before the adaptive controller
+        has enough samples, which feels like frozen/jerky playback.  Start at
+        a rate the CPU can hold, then let measured sender throughput raise it.
+        """
+        try:
+            configured = max(1, int(self.config.target_fps))
+        except (TypeError, ValueError):
+            configured = 30
+        floor = max(1, min(configured, int(getattr(self, "_fps_min", 24) or 24)))
+        ceiling = max(floor, min(configured, int(getattr(self, "_fps_max", 60) or 60)))
+        pixels = max(1, int(surface_width) * int(surface_height))
+        if getattr(self, "is_mobile", False):
+            sustainable = 30
+        elif pixels > 4_000_000:
+            sustainable = 30
+        elif pixels > 1_500_000:
+            # 1920x1080 desktop VP8 is already a substantial software encode;
+            # 45 fps is visibly smooth without spending the first seconds of a
+            # session oscillating down from 60 fps.
+            sustainable = 45
+        else:
+            sustainable = 60
+        return max(floor, min(ceiling, sustainable))
+
     async def _stream_monitor(self):
-        """Monitor streaming health and adjust FPS adaptively"""
+        """Monitor measured WebRTC sender health and adjust FPS adaptively."""
         while self.is_active:
             try:
-                await asyncio.sleep(5.0)  # Check every 5 seconds
+                # Two-second sampling reacts to Windows encoder overload in
+                # ~4 s instead of leaving 10 s of visibly stalled video before
+                # the second consecutive drop can lower the rate.
+                await asyncio.sleep(2.0)
 
                 if self._streamer and self._streamer.is_active:
                     stats = self._streamer.get_stats()
 
-                    # WebRTCStreamer reports frames_received; the legacy CDPStreamer
-                    # reported frames_sent. Both indicate total frame throughput so
-                    # the drop-rate math is identical.
-                    frames_total = stats.get('frames_sent', stats.get('frames_received', 0))
+                    # Queue drops happen at ingest; sender fps is measured in
+                    # CDPVideoTrack.recv and includes decode + VP8 encode time.
+                    frames_total = int(stats.get('frames_received', 0) or 0)
+                    dropped_total = int(stats.get('frames_dropped', 0) or 0)
+                    previous = getattr(self, "_stream_monitor_counts", None)
+                    self._stream_monitor_counts = (frames_total, dropped_total)
+                    if previous is None:
+                        frame_delta = dropped_delta = 0
+                    else:
+                        frame_delta = max(0, frames_total - previous[0])
+                        dropped_delta = max(0, dropped_total - previous[1])
+                    drop_total = frame_delta + dropped_delta
+                    drop_rate = (dropped_delta / drop_total) if drop_total > 0 else 0.0
 
-                    if frames_total > 0:
-                        # Calculate frame drop rate
-                        total = frames_total + stats.get('frames_dropped', 0)
-                        drop_rate = stats.get('frames_dropped', 0) / total if total > 0 else 0
+                    sender_fps = float(stats.get('webrtc_send_fps', 0) or 0)
+                    target_fps = max(1, int(self.current_fps or 0))
+                    sender_loaded = sender_fps > 0 and sender_fps < (target_fps * 0.82)
+                    queue_loaded = drop_rate > self._fps_drop_threshold
+                    now = time.monotonic()
 
-                        # Adaptive FPS logic
-                        if self._adaptive_fps_enabled:
-                            if drop_rate > self._fps_drop_threshold:
-                                # Frame drops detected - reduce FPS
-                                self._consecutive_drops += 1
-                                self._consecutive_recoveries = 0
+                    if self._adaptive_fps_enabled:
+                        if sender_fps <= 0:
+                            # No WebRTC sender yet (WebRTC still negotiating,
+                            # or the WS fallback is active).  Its zero fps is
+                            # not overload evidence; adapting here would raise
+                            # the rate before the first encoder sample exists.
+                            self._consecutive_drops = 0
+                            self._consecutive_recoveries = 0
+                        elif sender_loaded or queue_loaded:
+                            self._consecutive_drops += 1
+                            self._consecutive_recoveries = 0
 
-                                if self._consecutive_drops >= 2 and self.current_fps > self._fps_min:
-                                    new_fps = max(self._fps_min, self.current_fps - 10)
-                                    if new_fps != self.current_fps:
-                                        self.current_fps = new_fps
-                                        await self._update_stream_fps(new_fps)
-                                        log(f"Adaptive FPS: Reducing to {new_fps} FPS (drop rate: {drop_rate*100:.1f}%)")
-                                        self._consecutive_drops = 0
+                            if self._consecutive_drops >= 2 and self.current_fps > self._fps_min:
+                                # A severe miss can skip a step; gradually
+                                # probing downward is what finds the smooth
+                                # rate quickly without a long frozen startup.
+                                step = 20 if sender_fps < target_fps * 0.55 else 10
+                                new_fps = max(self._fps_min, self.current_fps - step)
+                                if new_fps != self.current_fps:
+                                    self.current_fps = new_fps
+                                    # Do not immediately probe the rate that
+                                    # just overloaded the encoder again.
+                                    self._fps_max = max(self._fps_min, min(self._fps_max, new_fps + 5))
+                                    self._fps_recovery_hold_until = now + 30.0
+                                    await self._update_stream_fps(new_fps)
+                                    log(f"Adaptive FPS: Reducing to {new_fps} FPS "
+                                        f"(sender={sender_fps:.1f}, drop={drop_rate*100:.1f}%)")
+                                    self._consecutive_drops = 0
 
-                            elif drop_rate < self._fps_recovery_threshold:
-                                # Good performance - increase FPS back
+                        else:
+                            self._consecutive_drops = 0
+                            hold_until = getattr(self, "_fps_recovery_hold_until", 0.0)
+                            sender_stable = sender_fps >= (target_fps * 0.94)
+                            if (sender_stable
+                                    and drop_rate < self._fps_recovery_threshold
+                                    and now >= hold_until):
                                 self._consecutive_recoveries += 1
-                                self._consecutive_drops = 0
-
-                                if self._consecutive_recoveries >= 3 and self.current_fps < self._fps_max:
+                                if self._consecutive_recoveries >= 6 and self.current_fps < self._fps_max:
                                     new_fps = min(self._fps_max, self.current_fps + 5)
                                     if new_fps != self.current_fps:
                                         self.current_fps = new_fps
                                         await self._update_stream_fps(new_fps)
                                         log(f"Adaptive FPS: Increasing to {new_fps} FPS (stable)")
                                         self._consecutive_recoveries = 0
+                            else:
+                                self._consecutive_recoveries = 0
 
-                        log(f"Stream Stats: FPS={stats.get('actual_fps', 0)}, "
-                             f"frames={frames_total}, dropped={stats.get('frames_dropped', 0)} ({drop_rate*100:.1f}%), "
-                             f"webrtc_state={stats.get('webrtc_state', 'n/a')}")
+                    log(f"Stream Stats: FPS={stats.get('actual_fps', 0)}, "
+                         f"sender={sender_fps:.1f}/{target_fps}, "
+                         f"decode={stats.get('webrtc_decode_ms', 0)}ms, "
+                         f"frames={frames_total}, dropped={dropped_total} "
+                         f"({drop_rate*100:.1f}% window), "
+                         f"css={stats.get('css_viewport', 'n/a')}, "
+                         f"dpr={stats.get('scale', 'n/a')}, "
+                         f"capture={stats.get('capture_resolution', 'n/a')}, "
+                         f"webrtc_state={stats.get('webrtc_state', 'n/a')}")
 
             except asyncio.CancelledError:
                 break
@@ -1978,14 +2381,20 @@ class NeoStreamingSession:
                 log_error(f"[Error] {e}")
 
     async def _update_stream_fps(self, new_fps: int):
-        """Update the stream FPS dynamically"""
+        """Apply an adaptive FPS to capture throttling and VP8 pacing."""
         try:
             if self._streamer and self._streamer.is_active:
-                # WebRTCStreamer stores target_fps on its config object
-                if hasattr(self._streamer, 'target_fps'):
-                    self._streamer.target_fps = new_fps
-                elif hasattr(self._streamer, 'config') and hasattr(self._streamer.config, 'target_fps'):
-                    self._streamer.config.target_fps = new_fps
+                setter = getattr(self._streamer, "set_target_fps", None)
+                if callable(setter):
+                    setter(new_fps)
+                else:
+                    if hasattr(self._streamer, 'target_fps'):
+                        self._streamer.target_fps = new_fps
+                    if hasattr(self._streamer, 'config') and hasattr(self._streamer.config, 'target_fps'):
+                        self._streamer.config.target_fps = new_fps
+                    track = getattr(self._streamer, "_video_track", None)
+                    if track is not None:
+                        track.framerate = int(new_fps)
                 log(f"Stream FPS updated to {new_fps}")
         except Exception as e:
             log_error(f"Error updating FPS: {e}")
@@ -2249,12 +2658,13 @@ class NeoStreamingSession:
     
     async def handle_input(self, input_data: Dict):
         """Handle remote-browser input using the client CSS pixel coordinates directly."""
-        if not self.is_active or not self.page:
+        active_page = self.get_active_page() if self.is_active else None
+        if not self.is_active or active_page is None:
             # Per-event path: one line per window, not one per mouse move.
             throttled(
                 logger, "input-drop-inactive-" + str(self.session_id),
                 "[INPUT][drop] session=%s active=%s page=%s",
-                self.session_id, self.is_active, bool(self.page),
+                self.session_id, self.is_active, active_page is not None,
             )
             return
 
@@ -2287,7 +2697,10 @@ class NeoStreamingSession:
 
         try:
             self.last_activity = time.time()
-            self._sync_dom_capture()
+            # WebRTC mode must not construct the legacy DOM-capture pipeline.
+            # It is kept available for explicitly-attached PCM/LPV archives.
+            if self.dom_capture is not None:
+                self._sync_dom_capture()
             active_page = self.get_active_page()
             backend_name = getattr(active_page, "_backend_name", type(active_page).__name__ if active_page else "none")
             if not self._input_handoff_logged:
@@ -2340,16 +2753,18 @@ class NeoStreamingSession:
                 await self.capture_remote_page(reason='mouseup')
 
             elif event in {'click', 'tap'}:
-                # Element-pure: route through the DOM-capture click relay
-                # using the captured element's data-mid / CSS selector.
                 selector = input_data.get('selector')
                 mid = input_data.get('mid')
                 backend = getattr(page, '_backend_name', type(page).__name__)
-                logger.debug(
-                    "[INPUT][click] session=%s backend=%s page_id=%s selector=%s mid=%s",
-                    self.session_id, backend, self.active_page_id, selector, mid,
-                )
-                if self.dom_capture:
+                if 'x' in input_data and 'y' in input_data:
+                    x = _px(input_data.get('x', 0))
+                    y = _px(input_data.get('y', 0))
+                    button = input_data.get('button', 0)
+                    button_map = {0: 'left', 1: 'middle', 2: 'right'}
+                    button_name = button_map.get(button, 'left')
+                    self.mouse_position = {'x': x, 'y': y}
+                    await page.mouse.click(x, y, button=button_name)
+                elif self.dom_capture:
                     handled = await self.dom_capture.handle_click(selector=selector, mid=mid)
                     if not handled:
                         throttled(
@@ -2363,8 +2778,6 @@ class NeoStreamingSession:
                         await page.click(selector, timeout=1200)
                     except Exception:
                         pass
-                if is_redraw_only_host(getattr(self, 'last_target_url', '')):
-                    await asyncio.sleep(0.18)
                 await self.capture_remote_page(reason='click')
 
             elif event == 'wheel':
@@ -2481,59 +2894,36 @@ class NeoStreamingSession:
                     if not url.startswith('http://') and not url.startswith('https://'):
                         url = 'https://' + url
                     log(f"[NAVIGATION] Admin requested goto: {url}")
-                    capture = self._sync_dom_capture()
-                    capture._explicit_navigation_in_progress = True
-                    try:
-                        await page.goto(url, wait_until='domcontentloaded', timeout=30000)
-                        self.current_domain = self._extract_domain(url)
-                        self._apply_snapshot_preference(url)
-
-                        if self.browser_manager:
-                            await self.browser_manager.profile_manager.add_visited_site(
-                                self.user_id,
-                                self.current_domain,
-                                title=await page.title() if page else '',
-                                favicon_url=f"https://{self.current_domain}/favicon.ico"
-                            )
-
-                        await self._save_profile_info()
-                        await self._send_metadata()
-                        await self.capture_remote_page(reason='goto')
-                    finally:
-                        capture._explicit_navigation_in_progress = False
+                    await page.goto(url, wait_until='domcontentloaded', timeout=30000)
+                    self.current_domain = self._extract_domain(url)
+                    if self.browser_manager:
+                        await self.browser_manager.profile_manager.add_visited_site(
+                            self.user_id,
+                            self.current_domain,
+                            title=await page.title() if page else '',
+                            favicon_url=f"https://{self.current_domain}/favicon.ico"
+                        )
+                    await self._save_profile_info()
+                    await self._send_metadata()
+                    await self.capture_remote_page(reason='goto')
 
             elif event == 'reload':
-                capture = self._sync_dom_capture()
-                capture._explicit_navigation_in_progress = True
-                try:
-                    await page.reload(wait_until='domcontentloaded', timeout=30000)
-                    await self.capture_remote_page(reason='reload')
-                finally:
-                    capture._explicit_navigation_in_progress = False
+                await page.reload(wait_until='domcontentloaded', timeout=30000)
+                await self.capture_remote_page(reason='reload')
 
             elif event == 'back':
-                capture = self._sync_dom_capture()
-                capture._explicit_navigation_in_progress = True
                 try:
-                    try:
-                        await page.go_back(wait_until='domcontentloaded', timeout=30000)
-                        await self.capture_remote_page(reason='back')
-                    except Exception:
-                        pass
-                finally:
-                    capture._explicit_navigation_in_progress = False
+                    await page.go_back(wait_until='domcontentloaded', timeout=30000)
+                    await self.capture_remote_page(reason='back')
+                except Exception:
+                    pass
 
             elif event == 'forward':
-                capture = self._sync_dom_capture()
-                capture._explicit_navigation_in_progress = True
                 try:
-                    try:
-                        await page.go_forward(wait_until='domcontentloaded', timeout=30000)
-                        await self.capture_remote_page(reason='forward')
-                    except Exception:
-                        pass
-                finally:
-                    capture._explicit_navigation_in_progress = False
+                    await page.go_forward(wait_until='domcontentloaded', timeout=30000)
+                    await self.capture_remote_page(reason='forward')
+                except Exception:
+                    pass
 
         except Exception as e:
             error_msg = str(e)
@@ -2704,6 +3094,14 @@ class NeoStreamingSession:
             log_error(f"input_sync apply failed: {exc}")
 
     async def capture_first_input(self):
+        # A live WebRTC screencast already reflects focus and typing in the
+        # video stream. Constructing the DOM mirror here would silently turn
+        # a streaming session into the legacy full-document path just
+        # because a keyboard opened.
+        if self._streamer and self._streamer.is_active:
+            return
+        if self.dom_capture is None:
+            return
         capture = self._sync_dom_capture()
         if capture and LIVE_DELTA and getattr(capture, "_delta_active", False):
             # Focus/input state is already local in the mirror and the remote
@@ -2748,25 +3146,72 @@ class NeoStreamingSession:
         
         return False
 
-    async def handle_resize(self, new_viewport: Dict):
-        """Store the client viewport and apply it directly as CSS pixels to the browser page.
+    async def _log_browser_geometry(self, reason: str = "resize") -> None:
+        """Log actual Chrome CSS viewport + DPR for deployment verification.
 
-        MOBILE FIDELITY FIX: resizing previously called
-        ``context.set_viewport_size`` — a method that does NOT exist on
-        Playwright's BrowserContext (only Page has it), so every viewport
-        change after connect (iOS URL-bar collapse, rotation) was silently
-        swallowed. The emulated browser then kept rendering at the stale
-        size while the client displayed the page at the new size —
-        white space and mismatched scale inside the browser.
+        The client-reported values say what was requested. This is the
+        ground truth from the renderer, so a stale launch argument, a
+        physical-pixel/CSS mix-up, or a viewport override that did not stick
+        is visible without attaching a debugger.
+        """
+        page = self.get_active_page()
+        if page is None or not hasattr(page, "evaluate"):
+            return
+        try:
+            geometry = await asyncio.wait_for(page.evaluate(
+                """() => ({
+                    cssWidth: window.innerWidth,
+                    cssHeight: window.innerHeight,
+                    dpr: window.devicePixelRatio,
+                    screenWidth: (window.screen && window.screen.width) || 0,
+                    screenHeight: (window.screen && window.screen.height) || 0,
+                    outerWidth: window.outerWidth,
+                    outerHeight: window.outerHeight
+                })"""
+            ), timeout=1.5)
+            if not isinstance(geometry, dict):
+                return
+            signature = (
+                int(geometry.get("cssWidth") or 0),
+                int(geometry.get("cssHeight") or 0),
+                round(float(geometry.get("dpr") or 0), 3),
+            )
+            if signature == getattr(self, "_last_browser_geometry", None):
+                return
+            self._last_browser_geometry = signature
+            logger.info(
+                "[VIEWPORT] %s css=%sx%s dpr=%s surface=%sx%s "
+                "screen=%sx%s outer=%sx%s",
+                reason,
+                signature[0], signature[1], signature[2],
+                int(round(signature[0] * signature[2])),
+                int(round(signature[1] * signature[2])),
+                int(geometry.get("screenWidth") or 0),
+                int(geometry.get("screenHeight") or 0),
+                int(geometry.get("outerWidth") or 0),
+                int(geometry.get("outerHeight") or 0),
+            )
+        except Exception as exc:
+            logger.debug("[VIEWPORT] %s geometry probe failed: %s", reason, exc)
+
+    async def handle_resize(self, new_viewport: Dict):
+        """Apply a client CSS-viewport + client-DPR resize to Chrome.
+
+        The client always sends CSS pixels.  Chrome keeps the same logical
+        viewport but rasterises its compositor surface at the integer
+        ``deviceScaleFactor`` so ``Page.startScreencast`` emits native
+        ``(cssW * N) x (cssH * N)`` frames.  The WebRTC/canvas client is then
+        told the physical dimensions in ``stream_meta`` so it can size its
+        drawing buffer for the viewer's real DPR.
         """
         try:
-            # Capture the old viewport first — the resize message doesn't
-            # carry the real device screen metrics, and they never change.
             _prev = getattr(self, 'viewport', None) or {}
+            css_w = max(1, int(new_viewport.get('width', self.viewport.get('width', 1920))))
+            css_h = max(1, int(new_viewport.get('height', self.viewport.get('height', 1080))))
             self.viewport = {
-                'width': int(new_viewport.get('width', self.viewport.get('width', 1920))),
-                'height': int(new_viewport.get('height', self.viewport.get('height', 1080))),
-                'pixelRatio': float(new_viewport.get('pixelRatio', 1.0))
+                'width': css_w,
+                'height': css_h,
+                'pixelRatio': float(new_viewport.get('pixelRatio', self.pixel_ratio or 1.0))
             }
             self.pixel_ratio = self.viewport.get('pixelRatio', 1.0)
             try:
@@ -2777,7 +3222,33 @@ class NeoStreamingSession:
             except Exception:
                 pass
 
-            size = {'width': self.viewport['width'], 'height': self.viewport['height']}
+            # Recalculate for the resized CSS viewport and the client's
+            # current DPR. Reusing the launch scale kept Chrome at the old
+            # surface size after monitor/browser zoom changes.
+            scale = float(_supersample_scale(
+                pixel_ratio=self.pixel_ratio,
+                is_mobile=self.is_mobile,
+                css_width=css_w,
+                css_height=css_h,
+            ))
+            self.supersample_scale = scale
+            # Keep a pending native re-acquire aimed at the new physical
+            # surface; a tab switch after resize must not reuse stale ideals.
+            native_bridge = getattr(self, "_native_bridge", None)
+            if native_bridge is not None:
+                native_options = dict(
+                    getattr(native_bridge, "last_options", None) or {}
+                )
+                native_options["captureWidth"] = max(1, int(round(css_w * scale)))
+                native_options["captureHeight"] = max(1, int(round(css_h * scale)))
+                native_bridge.last_options = native_options
+            size = {
+                'width': css_w,
+                'height': css_h,
+                'deviceScaleFactor': float(self.supersample_scale),
+                'screenWidth': css_w,
+                'screenHeight': css_h,
+            }
             applied = False
 
             # Resize every live page so the whole browser renders at the
@@ -2810,11 +3281,19 @@ class NeoStreamingSession:
 
             # Keep the physical-viewport snapshot in sync so metadata and
             # capture stay consistent after the resize.
-            try:
-                self._physical_viewport_width = self.viewport['width']
-                self._physical_viewport_height = self.viewport['height']
-            except Exception:
-                pass
+            self._physical_viewport_width = css_w
+            self._physical_viewport_height = css_h
+
+            if self._streamer and self._streamer.is_active:
+                try:
+                    await self._streamer.update_viewport(css_w, css_h, scale=self.supersample_scale)
+                except Exception as stream_err:
+                    log(f"[RESIZE] streamer viewport update failed: {stream_err}")
+
+            # Tell the viewer the physical frame dimensions immediately;
+            # without this a DPR-matched canvas keeps drawing at the old size.
+            await self._send_stream_meta()
+            await self._log_browser_geometry("resize")
 
         except Exception as e:
             log_error(f"Error in handle_resize: {e}")
@@ -2831,7 +3310,7 @@ class NeoStreamingSession:
     async def _notify_stream_error(self, error_message: str):
         """Notify client of streaming error - helps debug freeze issues"""
         try:
-            if self.websocket and not self.websocket.closed:
+            if self.websocket and not getattr(self.websocket, 'closed', False):
                 await self.websocket.send_json({
                     "type": "stream_error",
                     "message": error_message,
@@ -2841,6 +3320,57 @@ class NeoStreamingSession:
         except Exception as e:
             log_error(f"Failed to notify client of stream error: {e}")
 
+    def _supersampled_frame_size(self) -> tuple:
+        """Return ``(css_w, css_h, scale, frame_w, frame_h)`` for stream messages."""
+        css_w = max(1, int(self.viewport.get('width', 1920)))
+        css_h = max(1, int(self.viewport.get('height', 1080)))
+        scale = float(getattr(self, 'supersample_scale', 1) or 1)
+        frame_w = max(1, int(round(css_w * scale)))
+        frame_h = max(1, int(round(css_h * scale)))
+        return css_w, css_h, scale, frame_w, frame_h
+
+    def _stream_meta_payload(self) -> Dict:
+        """Physical frame geometry advertised to the DPR-aware viewer."""
+        css_w, css_h, scale, frame_w, frame_h = self._supersampled_frame_size()
+        return {
+            "type": "stream_meta",
+            "session_id": self.session_id,
+            "css_width": css_w,
+            "css_height": css_h,
+            "scale": scale,
+            "frame_width": frame_w,
+            "frame_height": frame_h,
+            "is_mobile": bool(self.is_mobile),
+        }
+
+    async def _send_stream_meta(self, include_webrtc_ready: bool = False):
+        """Tell the client the native super-sampled frame dimensions."""
+        try:
+            if not self.websocket or getattr(self.websocket, 'closed', False):
+                return
+            await self.websocket.send_json(self._stream_meta_payload())
+            native_bridge = getattr(self, "_native_bridge", None)
+            native_active = bool(
+                native_bridge is not None
+                and getattr(native_bridge, "capturing", False)
+            )
+            if (
+                include_webrtc_ready
+                and not native_active
+                and _AIORTC_AVAILABLE
+                and self._streamer is not None
+                and getattr(self._streamer, 'is_active', False)
+            ):
+                payload = self._stream_meta_payload()
+                payload["type"] = "webrtc_ready"
+                if getattr(self._streamer, 'config', None):
+                    payload["ice_servers"] = self._streamer.config.ice_servers
+                else:
+                    payload["ice_servers"] = []
+                await self.websocket.send_json(payload)
+        except Exception as exc:
+            log(f"[STREAM META] send failed: {exc}")
+
     async def _send_metadata(self):
         """Send session metadata to client"""
         if not self.page:
@@ -2848,15 +3378,19 @@ class NeoStreamingSession:
 
         try:
             title = await self.page.title()
+            css_w, css_h, scale, frame_w, frame_h = self._supersampled_frame_size()
 
-            # LOGICAL-PIXEL POLICY: always send the client's logical (CSS)
-            # pixel dimensions with pixelRatio: 1. The client must NOT
-            # rescale anything - the server already uses CSS pixels for
-            # the browser layout, the screencast capture, and WebRTC frames.
+            # LOGICAL-PIXEL POLICY: the client's layout viewport stays in CSS
+            # pixels.  The physical capture is larger by the integer
+            # super-sample factor, which the client uses only for its canvas
+            # backing store.
             viewport_data = {
-                "width": self.viewport['width'],
-                "height": self.viewport['height'],
-                "pixelRatio": 1,  # 1.0 - dimensions are already in CSS pixels
+                "width": css_w,
+                "height": css_h,
+                "pixelRatio": 1,
+                "scale": scale,
+                "frame_width": frame_w,
+                "frame_height": frame_h,
             }
 
             await self.websocket.send_json({
@@ -2866,6 +3400,9 @@ class NeoStreamingSession:
                 "session_id": self.session_id,
                 "user_id": self.user_id,
                 "viewport": viewport_data,
+                "scale": scale,
+                "frame_width": frame_w,
+                "frame_height": frame_h,
                 "gpu_mode": self.config.use_gpu,
                 "gpu_id": self.gpu_id,
                 "quality": self.current_quality,
@@ -2896,6 +3433,543 @@ class NeoStreamingSession:
 
         except Exception:
             pass
+
+    async def stop_server_video_pipeline(self) -> None:
+        """Stop server-side capture/encode while keeping the browser alive.
+
+        The native-capture trial must measure Chrome's encoder without an
+        aiortc/OpenCV pipeline competing for CPU in parallel.
+        """
+        try:
+            self._streaming_shutdown_event.set()
+        except Exception:
+            pass
+        task = getattr(self, "_streaming_task", None)
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await asyncio.wait_for(task, timeout=3.0)
+            except (asyncio.CancelledError, asyncio.TimeoutError):
+                pass
+            except Exception:
+                logger.debug("[NATIVE-CAPTURE] server streaming task stop failed", exc_info=True)
+        self._streaming_task = None
+        monitor = getattr(self, "_stream_monitor_task", None)
+        if monitor is not None and not monitor.done():
+            monitor.cancel()
+        self._stream_monitor_task = None
+        # Cookie/profile persistence and navigation reporting are not video
+        # work; keep them alive across the native/server lane switch.
+        self._ensure_session_background_tasks(include_stream_monitor=False)
+        streamer = getattr(self, "_streamer", None)
+        self._streamer = None
+        if streamer is not None:
+            try:
+                await streamer.stop()
+            except Exception:
+                logger.debug("[NATIVE-CAPTURE] server streamer stop failed", exc_info=True)
+        log("[NATIVE-CAPTURE] server video pipeline stopped (browser kept alive)")
+
+    async def resume_server_video_pipeline(self) -> None:
+        """Best-effort restore of the normal server WebRTC path.
+
+        The native trial must never leave a session without video when the
+        Chrome capture path is unavailable or the operator cancels it.
+        """
+        try:
+            if not self.is_active:
+                return
+            self._ensure_session_background_tasks(include_stream_monitor=False)
+            task = getattr(self, "_streaming_task", None)
+            if task is not None and not task.done():
+                return
+            self._streaming_shutdown_event.clear()
+            self._streaming_task = asyncio.create_task(
+                self._streaming_loop_independent()
+            )
+            log("[NATIVE-CAPTURE] server video pipeline resumed")
+        except Exception:
+            logger.debug("[NATIVE-CAPTURE] server pipeline resume failed", exc_info=True)
+
+    def _native_controller_alive(self) -> bool:
+        page = getattr(self, "_native_controller_page", None)
+        if page is None:
+            return False
+        try:
+            if getattr(page, "_closed", False):
+                return False
+            is_closed = getattr(page, "is_closed", None)
+            if callable(is_closed) and is_closed():
+                return False
+        except Exception:
+            return False
+        return True
+
+    async def _evaluate_with_user_gesture(self, page: Any, expression: str,
+                                          timeout_ms: int = 20000) -> Any:
+        """Runtime.evaluate with userGesture=true for getDisplayMedia.
+
+        Playwright does not expose the protocol's userGesture flag through
+        page.evaluate(), and SeleniumBase's page wrapper is intentionally
+        Playwright-shaped.  Use a raw CDP session for both backends.
+        """
+        from native_capture import decode_cdp_evaluate_value
+
+        params = {
+            "expression": expression,
+            "awaitPromise": True,
+            "returnByValue": True,
+            "userGesture": True,
+            "allowUnsafeEvalBlockedByCSP": True,
+        }
+        # SeleniumBase adapter: page._session is the page-scoped CDP session.
+        sb_session = getattr(page, "_session", None)
+        if sb_session is not None and callable(getattr(sb_session, "send", None)):
+            response = await sb_session.send(
+                "Runtime.evaluate", params, timeout=max(5, timeout_ms / 1000)
+            )
+            return decode_cdp_evaluate_value(response)
+
+        # Playwright: create a temporary CDP session on the controller page.
+        cdp = await page.context.new_cdp_session(page)
+        try:
+            response = await cdp.send("Runtime.evaluate", params)
+            return decode_cdp_evaluate_value(response)
+        finally:
+            try:
+                await cdp.detach()
+            except Exception:
+                pass
+
+    async def start_native_capture(self, viewer_ws: Any = None,
+                                   options: Optional[Dict[str, Any]] = None,
+                                   viewer_generation: Optional[int] = None,
+                                   expected_bridge: Any = None,
+                                   expected_native_generation: Optional[int] = None) -> Dict[str, Any]:
+        """Open/reuse the controller tab and start Chrome tab capture.
+
+        Returns the actual captured track settings reported by Chrome.  The
+        caller is responsible for advertising native_capture_ready only after
+        this method succeeds.
+
+        ``viewer_generation`` prevents a delayed start from an old WebSocket
+        from stealing the viewer slot after a reconnect. ``expected_bridge``
+        is used by the server's automatic re-acquire task: if the operator or
+        client has already stopped that native lane, the stale task must not
+        create a fresh bridge behind the fallback's back.
+        ``expected_native_generation`` fences every in-flight start against a
+        concurrent native_capture_stop; without it a delayed start could
+        re-open Chrome capture after the client had already fallen back.
+        """
+        from native_capture import (
+            NATIVE_CAPTURE_TARGET_TITLE,
+            create_bridge,
+            native_capture_enabled,
+            new_native_capture_token,
+        )
+
+        if not native_capture_enabled():
+            raise RuntimeError("native capture is disabled (set NATIVE_CAPTURE=true)")
+        if not self.is_active:
+            raise RuntimeError("session is not active")
+        target = self.get_active_page()
+        if target is None:
+            raise RuntimeError("no active content tab to capture")
+
+        options = {
+            k: v for k, v in dict(options or {}).items()
+            if k not in ("type", "session_id")
+        }
+        async with self._native_start_lock:
+            native_started = False
+            abandoned = False
+            try:
+                if (expected_native_generation is not None
+                        and self._native_generation != expected_native_generation):
+                    abandoned = True
+                    raise RuntimeError("native capture start was superseded by a stop")
+                # The active tab may have changed while this start waited for
+                # the lock; only reuse/capture the tab that is active now.
+                target = self.get_active_page()
+                if target is None:
+                    raise RuntimeError("no active content tab to capture")
+                target_identity = self._page_target_identity(target) or f"object:{id(target)}"
+                bridge = self._native_bridge
+                if expected_bridge is not None and bridge is not expected_bridge:
+                    abandoned = True
+                    raise RuntimeError("native capture was stopped before it could restart")
+                if viewer_ws is not None and viewer_generation is not None:
+                    try:
+                        current = self.is_websocket_current(viewer_ws, viewer_generation)
+                    except Exception:
+                        current = False
+                    if not current:
+                        abandoned = True
+                        raise RuntimeError("native capture viewer socket is no longer current")
+
+                # Native and server video must never encode at the same time.
+                # This happens only after the stale-task guards above so a
+                # cancelled reconnect cannot stop the fallback lane.
+                await self.stop_server_video_pipeline()
+                if (expected_native_generation is not None
+                        and self._native_generation != expected_native_generation):
+                    abandoned = True
+                    raise RuntimeError("native capture start was stopped")
+
+                # Reconnect fast path: the controller/track survived the socket
+                # drop. Reuse it only when the content tab is still the one the
+                # track is bound to; tab changes force a fresh acquisition.
+                if (bridge is not None and bridge.capturing
+                        and bridge.controller_ready.is_set()
+                        and self._native_controller_alive()
+                        and getattr(bridge, "capture_target_id", None) == target_identity):
+                    if viewer_ws is not None:
+                        await bridge.attach_viewer(viewer_ws)
+                    if options:
+                        bridge.last_options = dict(options)
+                    ice_servers = list(getattr(bridge, "ice_servers", None) or [
+                        {"urls": "stun:stun.l.google.com:19302"},
+                        {"urls": "stun:stun1.l.google.com:19302"},
+                    ])
+                    log(f"[NATIVE-CAPTURE] reusing live Chrome track for {self.session_id}")
+                    native_started = True
+                    return {
+                        "ok": True,
+                        "session_id": self.session_id,
+                        "capture": dict(bridge.last_stats or {}),
+                        "ice_servers": ice_servers,
+                        "controller": bridge.status(),
+                    }
+
+                if bridge is None:
+                    bridge = await create_bridge(self.session_id, new_native_capture_token())
+                    self._native_bridge = bridge
+                # This attempt is going to replace any previous track. Mark
+                # it non-capturing now so a failure cannot leave a stale
+                # ``capturing=True`` suppressing the server fallback forever.
+                bridge.capturing = False
+                if viewer_ws is not None:
+                    await bridge.attach_viewer(viewer_ws)
+                if options:
+                    bridge.last_options = dict(options)
+                elif getattr(bridge, "last_options", None):
+                    options = dict(bridge.last_options)
+
+                if not self._native_controller_alive():
+                    bridge.controller_ready.clear()
+                    bridge.capturing = False
+                    self._native_controller_opening = True
+                    try:
+                        page = await self.context.new_page()
+                    finally:
+                        # The opening flag covers events delivered while
+                        # new_page() is in flight; the page object identity
+                        # covers any late duplicate event.
+                        self._native_controller_opening = False
+                    self._native_controller_page = page
+                    port = int(getattr(self.config, "port", 8446) or 8446)
+                    scheme = (
+                        "https" if getattr(self.config, "use_https", False)
+                        else "http"
+                    )
+                    controller_url = (
+                        f"{scheme}://127.0.0.1:{port}/native-capture/controller"
+                        f"?session_id={self.session_id}&token={bridge.token}"
+                    )
+                    await page.goto(
+                        controller_url,
+                        wait_until="domcontentloaded",
+                        timeout=15000,
+                    )
+                    await asyncio.wait_for(
+                        bridge.controller_ready.wait(), timeout=12.0
+                    )
+                elif not bridge.controller_ready.is_set():
+                    try:
+                        await asyncio.wait_for(bridge.controller_ready.wait(), timeout=8.0)
+                    except asyncio.TimeoutError:
+                        # Reload a live-but-disconnected controller document.
+                        self._native_controller_page = None
+                        raise RuntimeError("native capture controller did not connect")
+
+                target = self.get_active_page()
+                if target is None:
+                    raise RuntimeError("content tab disappeared before capture")
+                target_identity = self._page_target_identity(target) or f"object:{id(target)}"
+
+                try:
+                    old_title = await target.title()
+                except Exception:
+                    old_title = ""
+                try:
+                    await target.evaluate(
+                        "(title) => { document.title = title; return document.title; }",
+                        NATIVE_CAPTURE_TARGET_TITLE,
+                    )
+                except Exception as exc:
+                    raise RuntimeError(f"could not mark content tab for capture: {exc}")
+
+                ice_servers = options.get("iceServers") or [
+                    {"urls": "stun:stun.l.google.com:19302"},
+                    {"urls": "stun1.l.google.com:19302"},
+                ]
+                viewport = getattr(self, "viewport", None) or {}
+                css_w = max(1, int(viewport.get("width", 1920) or 1920))
+                css_h = max(1, int(viewport.get("height", 1080) or 1080))
+                capture_scale = float(
+                    getattr(self, "supersample_scale", 0)
+                    or getattr(self, "pixel_ratio", 1.0) or 1.0
+                )
+                capture_width = int(options.get("captureWidth") or round(css_w * capture_scale))
+                capture_height = int(options.get("captureHeight") or round(css_h * capture_scale))
+                capture_width = max(1, min(7680, capture_width))
+                capture_height = max(1, min(4320, capture_height))
+                frame_rate = max(1, min(60, int(options.get("frameRate", 60) or 60)))
+                bitrate = max(
+                    100_000,
+                    min(50_000_000, int(options.get("bitrate", 12_000_000) or 12_000_000)),
+                )
+                payload = {
+                    "frameRate": frame_rate,
+                    "captureWidth": capture_width,
+                    "captureHeight": capture_height,
+                    "bitrate": bitrate,
+                    "contentHint": str(options.get("contentHint", "detail") or "detail"),
+                    "degradationPreference": str(
+                        options.get("degradationPreference", "maintain-resolution")
+                        or "maintain-resolution"
+                    ),
+                    "iceServers": ice_servers,
+                }
+                expression = (
+                    "(async () => {"
+                    "if (typeof window.startNativeCapture !== 'function')"
+                    "  return {ok:false, error:'controller start function missing'};"
+                    f"return await window.startNativeCapture({json.dumps(payload)});"
+                    "})()"
+                )
+                try:
+                    result = await self._evaluate_with_user_gesture(
+                        self._native_controller_page,
+                        expression,
+                        timeout_ms=20000,
+                    )
+                finally:
+                    # Restore only if the page has not replaced our sentinel title
+                    # while the capture picker was being accepted.
+                    try:
+                        await target.evaluate(
+                            "([sentinel, old]) => {"
+                            "if (document.title === sentinel) document.title = old;"
+                            "return document.title;"
+                            "}",
+                            [NATIVE_CAPTURE_TARGET_TITLE, old_title],
+                        )
+                    except Exception:
+                        pass
+
+                if (expected_native_generation is not None
+                        and self._native_generation != expected_native_generation):
+                    abandoned = True
+                    raise RuntimeError("native capture start was stopped")
+
+                if not isinstance(result, dict) or not result.get("ok"):
+                    message = (
+                        result.get("error") if isinstance(result, dict) else str(result)
+                    ) or "unknown getDisplayMedia failure"
+                    bridge.last_error = str(message)
+                    raise RuntimeError(str(message))
+
+                bridge.capturing = True
+                bridge.started_at = time.time()
+                bridge.last_error = ""
+                bridge.last_stats = dict(result.get("settings") or {})
+                bridge.capture_target_id = target_identity
+                bridge.ice_servers = list(ice_servers)
+                try:
+                    # Input belongs to the content tab, not the controller.
+                    await target.bring_to_front()
+                except Exception:
+                    pass
+                log(
+                    f"[NATIVE-CAPTURE] Chrome tab capture active: "
+                    f"{bridge.last_stats.get('width', '?')}x"
+                    f"{bridge.last_stats.get('height', '?')} "
+                    f"@ {bridge.last_stats.get('frameRate', '?')}fps"
+                )
+                # The user may have switched tabs while Chrome was showing
+                # its capture prompt. The scheduler normally catches this via
+                # the start lock; this post-acquire check closes the remaining
+                # race and re-acquires the now-active renderer.
+                current_target = self.get_active_page()
+                current_identity = (
+                    self._page_target_identity(current_target)
+                    if current_target is not None else None
+                ) or (f"object:{id(current_target)}" if current_target is not None else None)
+                if current_target is None or current_identity != target_identity:
+                    self._schedule_native_capture_restart(
+                        "tab_switch", force=True
+                    )
+                native_started = True
+                return {
+                    "ok": True,
+                    "session_id": self.session_id,
+                    "capture": bridge.last_stats,
+                    "ice_servers": ice_servers,
+                    "controller": bridge.status(),
+                }
+            finally:
+                if not native_started and not abandoned:
+                    # A failed re-acquire may already have released the old
+                    # Chrome track. Always tell the controller to stop it
+                    # before the server encoder comes back, and always resume
+                    # the fallback lane unless a newer/native owner exists.
+                    bridge = getattr(self, "_native_bridge", None)
+                    if bridge is not None:
+                        bridge.capturing = False
+                        try:
+                            await asyncio.wait_for(
+                                bridge.send_controller({"type": "stop"}), timeout=2.0
+                            )
+                        except Exception:
+                            pass
+                    await self.resume_server_video_pipeline()
+
+    async def handle_native_webrtc_offer(self, sdp: str, sdp_type: str = "offer",
+                                         options: Optional[Dict[str, Any]] = None) -> None:
+        bridge = getattr(self, "_native_bridge", None)
+        if bridge is None or not bridge.capturing:
+            raise RuntimeError("native capture is not active")
+        await bridge.send_controller({
+            "type": "offer",
+            "sdp": sdp,
+            "sdp_type": sdp_type or "offer",
+            "options": dict(options or {}),
+        })
+
+    async def handle_native_webrtc_ice(self, candidate_data: Any) -> None:
+        bridge = getattr(self, "_native_bridge", None)
+        if bridge is None or not bridge.controller_ready.is_set():
+            return
+        await bridge.send_controller({
+            "type": "ice_candidate",
+            "candidate": candidate_data,
+        })
+
+    async def stop_native_capture(self, advance_generation: bool = True) -> None:
+        from native_capture import drop_bridge
+
+        # The WebSocket endpoint reserves the generation synchronously when
+        # it receives native_capture_stop, then calls us with
+        # advance_generation=False.  Direct callers (cleanup) advance here.
+        if advance_generation:
+            self._native_generation += 1
+        restart_task = getattr(self, "_native_restart_task", None)
+        if restart_task is not None and not restart_task.done():
+            restart_task.cancel()
+            try:
+                await asyncio.wait_for(restart_task, timeout=1.0)
+            except (asyncio.CancelledError, asyncio.TimeoutError):
+                pass
+            except Exception:
+                pass
+        self._native_restart_task = None
+        bridge = getattr(self, "_native_bridge", None)
+        self._native_bridge = None
+        if bridge is not None:
+            bridge.capturing = False
+            try:
+                await asyncio.wait_for(
+                    bridge.send_controller({"type": "stop"}), timeout=2.0
+                )
+            except Exception:
+                pass
+        page = getattr(self, "_native_controller_page", None)
+        self._native_controller_page = None
+        if page is not None:
+            try:
+                await asyncio.wait_for(page.close(), timeout=3.0)
+            except Exception:
+                pass
+        try:
+            await drop_bridge(self.session_id)
+        except Exception:
+            pass
+        # A manual stop should put the normal server WebRTC/WS path back.
+        # During session cleanup is_active is already false, so this is a no-op.
+        await self.resume_server_video_pipeline()
+        log("[NATIVE-CAPTURE] stopped")
+
+    def _schedule_native_capture_restart(self, reason: str,
+                                         force: bool = False) -> None:
+        bridge = getattr(self, "_native_bridge", None)
+        if bridge is None:
+            return
+        if not force and not getattr(bridge, "capturing", False):
+            return
+        task = getattr(self, "_native_restart_task", None)
+        if task is not None and not task.done():
+            return
+
+        generation = self._native_generation
+
+        async def _restart() -> None:
+            try:
+                if self._native_bridge is not bridge or self._native_generation != generation:
+                    return
+                # Tell the viewer to hold its current peer through the brief
+                # tab-switch/track-ended re-acquisition instead of treating
+                # the controller's intentional peer close as a failure. Send
+                # this before the settle delay so a fast ICE failure cannot
+                # win the race and tear down the native lane.
+                try:
+                    await bridge.send_viewer({
+                        "type": "native_capture_status",
+                        "stage": "restarting",
+                        "reason": reason,
+                        "message": "Re-acquiring Chrome capture for the active tab",
+                    })
+                except Exception:
+                    pass
+                await asyncio.sleep(0.6)
+                if self._native_bridge is not bridge or self._native_generation != generation:
+                    return
+                # Never attach a stale socket that is still waiting for its
+                # disconnect cleanup; the new /ws connection will request (or
+                # has already requested) its own native start.
+                viewer = bridge.viewer_ws
+                if viewer is not None and viewer is not getattr(self, "websocket", None):
+                    viewer = None
+                await self.start_native_capture(
+                    viewer_ws=viewer,
+                    options=dict(getattr(bridge, "last_options", {}) or {}),
+                    expected_bridge=bridge,
+                    expected_native_generation=generation,
+                )
+                if self._native_bridge is not bridge or self._native_generation != generation:
+                    return
+                await bridge.send_viewer({
+                    "type": "native_capture_ready",
+                    "reason": reason,
+                    "session_id": self.session_id,
+                    "capture": bridge.last_stats,
+                    "ice_servers": list(getattr(bridge, "ice_servers", None) or []),
+                })
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if self._native_bridge is not bridge or self._native_generation != generation:
+                    return
+                logger.warning("[NATIVE-CAPTURE] restart after %s failed: %s", reason, exc)
+                try:
+                    await bridge.send_viewer({
+                        "type": "native_capture_error",
+                        "message": f"restart after {reason} failed: {exc}",
+                    })
+                except Exception:
+                    pass
+
+        self._native_restart_task = asyncio.create_task(_restart())
 
     async def handle_webrtc_offer(self, sdp: str, sdp_type: str) -> Dict:
         """
@@ -3026,9 +4100,19 @@ class NeoStreamingSession:
                 pass
 
         try:
-            self._sync_dom_capture()
+            if self.dom_capture is not None:
+                self._sync_dom_capture()
         except Exception:
             logger.debug("[Reconnect] DOM capture rebind failed", exc_info=True)
+
+        # Rebind the live super-sampled streamer to the replacement socket.
+        # This also drops the old PeerConnection so the client can negotiate a
+        # fresh one, while the cached SSCF frame paints immediately.
+        if self._streamer and self._streamer.is_active:
+            try:
+                await self._streamer.rebind_websocket(self.websocket)
+            except Exception:
+                logger.debug("[Reconnect] WebRTC rebind failed", exc_info=True)
 
         # Update state
         self.last_activity = time.time()
@@ -3046,12 +4130,19 @@ class NeoStreamingSession:
                     logger.debug("[Reconnect] profile wake update failed", exc_info=True)
             log(f"Woke session {self.session_id} from sleep")
 
-        # Send metadata to reconnected client
-        await self._send_metadata()
-
-        # Resume streaming if applicable - fire-and-forget (no await needed)
+        # Resume streaming if it was completely stopped (e.g. after a crash)
+        # before advertising webrtc_ready, otherwise the client's offer could
+        # arrive while there is no streamer to answer it.
         if self._streamer and not self._streamer.is_active:
-            asyncio.create_task(self._streamer.start(self.page, self.websocket))
+            try:
+                await self._streamer.start(self.page, self.websocket)
+            except Exception:
+                logger.debug("[Reconnect] streamer restart failed", exc_info=True)
+
+        # Send metadata to reconnected client, then re-advertise the physical
+        # frame geometry and request a fresh WebRTC offer.
+        await self._send_metadata()
+        await self._send_stream_meta(include_webrtc_ready=True)
 
         log(f"Websocket reattached successfully for session {self.session_id} (generation={generation})")
         return generation
@@ -3154,6 +4245,16 @@ class NeoStreamingSession:
         self.is_active = False
         self.is_sleeping = False
         self.inputs_enabled = False
+
+        # Close the native-capture controller/peer and release its registry
+        # entry.  The browser itself is torn down below as usual.
+        try:
+            restart_task = getattr(self, "_native_restart_task", None)
+            if restart_task is not None and not restart_task.done():
+                restart_task.cancel()
+            await self.stop_native_capture()
+        except Exception:
+            logger.debug("[Cleanup] native capture shutdown failed", exc_info=True)
 
         # Cancel ALL background tasks
         tasks_to_cancel = [
@@ -3464,10 +4565,12 @@ TO
 FULL URL
 {display_new}"""
             
-            # Send to Telegram via main.py function
+            # Send via the same telegram_bot entry point used by the API and
+            # session manager.  ``main`` never exported this symbol, so every
+            # navigation logged an import error and dropped the notification.
             try:
-                from main import send_telegram_notification
-                await send_telegram_notification(message.strip())
+                from telegram_bot import send_telegram_notification
+                await send_telegram_notification(message.strip(), CONFIG)
             except Exception as e:
                 log_error(f"[Telegram Nav Error] {e}")
                     

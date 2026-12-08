@@ -110,10 +110,12 @@ class UltraConfig:
     # behaviour (smaller frames, visibly softer).
     stream_dpr: float = 2.0
 
-    # Adaptive FPS Settings - ENABLED for 60 FPS
+    # Adaptive FPS Settings - 60 FPS is a ceiling, not a promise.  Software
+    # VP8 encoding a 2x/3x desktop surface cannot hold 60 fps on many Windows
+    # machines; a stable 24-45 fps feels much smoother than an unstable 60.
     adaptive_fps: bool = True  # Enabled - allows dynamic FPS adjustment
-    fps_min: int = 60  # Minimum FPS (60 FPS target)
-    fps_max: int = 60  # Maximum FPS (locked at 60 FPS)
+    fps_min: int = 24  # Floor for overloaded high-DPR sessions
+    fps_max: int = 60  # Maximum FPS when the sender can sustain it
     fps_drop_threshold: float = 0.1  # Drop FPS if >10% frames dropped
     fps_recovery_threshold: float = 0.02  # Recover FPS if <2% frames dropped
 
@@ -245,6 +247,13 @@ class UltraConfig:
     enable_extension_capture: bool = True
     enable_live_library: bool = True
 
+    # native_capture_enabled: Chrome-native getDisplayMedia capture and
+    #                          direct-to-viewer WebRTC. client.html prefers
+    #                          this lane and falls back to server WebRTC/WS.
+    #                          Adds automation switches to newly launched
+    #                          Chrome; existing browser processes need restart.
+    native_capture_enabled: bool = True
+
     # -------------------------------------------------------------------------
     # Browser backend (MIGRATION_SELENIUMBASE.md)
     # -------------------------------------------------------------------------
@@ -359,6 +368,7 @@ class UltraConfig:
             "PROXY_LOG_PATH": ("proxy_log_path", str),
             "ENABLE_EXTENSION_CAPTURE": ("enable_extension_capture", lambda x: x.lower() in ("1", "true", "yes", "on")),
             "ENABLE_LIVE_LIBRARY": ("enable_live_library", lambda x: x.lower() in ("1", "true", "yes", "on")),
+            "NATIVE_CAPTURE": ("native_capture_enabled", lambda x: x.lower() in ("1", "true", "yes", "on")),
             "BROWSER_BACKEND": ("browser_backend", str),
             "CAPTCHA_MODE": ("captcha_mode", str),
             "ARCHIVE_FORMAT": ("archive_format", str),
@@ -505,6 +515,67 @@ def frame_to_css(value, dpr: float = None) -> float:
     if scale <= 0:
         scale = 1.0
     return number / scale
+
+
+def supersample_scale(
+    pixel_ratio=None,
+    is_mobile: bool = False,
+    css_width: int = 0,
+    css_height: int = 0,
+    max_surface_dim: int = 0,
+) -> float:
+    """Return the browser surface scale for the client's real DPR.
+
+    The layout viewport is always the client's CSS-pixel size.  Chrome's
+    compositor surface is then rasterised at ``CSS x client DPR`` so the
+    browser opens/resizes exactly like the user's own browser instead of
+    treating physical device pixels as CSS pixels.
+
+    ``is_mobile`` is accepted for backwards compatibility but must not force
+    a phone to 3x: a 1x/2x client should not pay for pixels it cannot show.
+    A surface cap remains as a safety valve for very large CSS viewports.
+    """
+    import math
+
+    env_forced = (os.environ.get("SUPER_SAMPLE_SCALE") or "").strip()
+    if env_forced:
+        try:
+            forced = float(env_forced)
+            if math.isfinite(forced) and forced > 0:
+                return round(min(3.0, max(1.0, forced)), 3)
+        except (TypeError, ValueError):
+            pass
+
+    if max_surface_dim <= 0:
+        try:
+            max_surface_dim = int(os.environ.get("SUPER_SAMPLE_MAX_DIM") or 3840)
+        except (TypeError, ValueError):
+            max_surface_dim = 3840
+    max_surface_dim = max(1280, max_surface_dim)
+
+    try:
+        cw = max(0, int(css_width or 0))
+    except (TypeError, ValueError):
+        cw = 0
+    try:
+        ch = max(0, int(css_height or 0))
+    except (TypeError, ValueError):
+        ch = 0
+
+    # A valid client DPR is authoritative.  Missing/broken values fall back
+    # to 1x (a CSS pixel is always a usable surface pixel) rather than the
+    # old server-side 2x/3x guess.
+    target = clamp_dpr(pixel_ratio, 1.0)
+
+    largest_css = max(cw, ch)
+    if largest_css > 0:
+        # Keep unusually large viewports bounded without ever going below
+        # 1 CSS px = 1 surface px.  Quarter-DPR steps avoid needless quality
+        # loss while retaining the old 4K-safety behaviour.
+        while target > 1.0 and (largest_css * target) > max_surface_dim:
+            target = max(1.0, round(target - 0.25, 3))
+
+    return float(max(1.0, min(3.0, target)))
 
 
 # Paths

@@ -10,6 +10,7 @@ import json
 import subprocess
 import time
 import hashlib
+import hmac
 import os
 import shutil
 import zipfile
@@ -4800,6 +4801,49 @@ async def client_page(request: Request):
     if not _public_pages_open():
         return _public_page_closed()
     return _render_client_html(request)
+
+
+@app.get("/native-capture")
+async def native_capture_test_page():
+    """Isolated viewer for the Chrome-native capture/encode trial.
+
+    This does not replace /client.html.  It exists so native Chrome capture can
+    be measured against the existing server-encoded WebRTC/WS paths.
+    """
+    page = get_base_path() / "native_capture_test.html"
+    if not page.exists():
+        return HTMLResponse("<h1>native_capture_test.html not found</h1>", status_code=404)
+    return FileResponse(page, headers={
+        "Cache-Control": "no-store",
+        "Referrer-Policy": "no-referrer",
+        "X-Frame-Options": "DENY",
+    })
+
+
+@app.get("/native-capture/motion")
+async def native_capture_motion_page():
+    """Local high-motion target for repeatable native-capture FPS tests."""
+    page = get_base_path() / "native_capture_motion.html"
+    if not page.exists():
+        return HTMLResponse("<h1>native_capture_motion.html not found</h1>", status_code=404)
+    return FileResponse(page, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/native-capture/controller")
+async def native_capture_controller_page():
+    """Automation-only tab that owns the captured MediaStreamTrack.
+
+    The page carries no authority by itself: its WebSocket is accepted only
+    with the random per-session token embedded in the URL that Python opened.
+    """
+    page = get_base_path() / "native_capture_controller.html"
+    if not page.exists():
+        return HTMLResponse("<h1>native_capture_controller.html not found</h1>", status_code=404)
+    return FileResponse(page, headers={
+        "Cache-Control": "no-store",
+        "Referrer-Policy": "no-referrer",
+        "X-Frame-Options": "DENY",
+    })
 
 
 # /remote endpoints removed - clients should use `/client.html` and `/ws`
@@ -11398,6 +11442,147 @@ async def _enter_lpv_only_mode(websocket: WebSocket, init_data: dict) -> None:
             pass
 
 
+@app.websocket("/ws/native-capture")
+async def native_capture_controller_websocket(websocket: WebSocket):
+    """Signaling socket for the automation-owned Chrome controller tab.
+
+    Only the random per-session token created by start_native_capture() can
+    attach.  The socket carries SDP/ICE/status, never video frames.
+    """
+    await websocket.accept()
+    session_id = (websocket.query_params.get("session_id") or "").strip()
+    token = (websocket.query_params.get("token") or "").strip()
+    bridge = None
+    try:
+        from native_capture import get_bridge
+        bridge = await get_bridge(session_id)
+        if bridge is None or not session_id or not token:
+            await websocket.close(code=1008, reason="unknown native capture session")
+            return
+        if not hmac.compare_digest(str(bridge.token), str(token)):
+            await websocket.close(code=1008, reason="invalid native capture token")
+            return
+        await bridge.attach_controller(websocket)
+        logger.info("[NATIVE-CAPTURE] controller connected for %s", session_id)
+
+        while True:
+            raw = await websocket.receive_text()
+            try:
+                message = json.loads(raw)
+            except Exception:
+                continue
+            if not isinstance(message, dict):
+                continue
+            msg_type = message.get("type") or ""
+            session = None
+            try:
+                if session_manager:
+                    session = await session_manager.get_session(session_id)
+            except Exception:
+                session = None
+
+            if msg_type == "ready":
+                logger.info("[NATIVE-CAPTURE] controller ready for %s", session_id)
+                await bridge.send_viewer({
+                    "type": "native_capture_status",
+                    "stage": "controller_ready",
+                    "message": "Chrome controller connected",
+                })
+            elif msg_type == "capture_started":
+                bridge.capturing = True
+                bridge.started_at = time.time()
+                bridge.last_stats = dict(message.get("settings") or {})
+                logger.info(
+                    "[NATIVE-CAPTURE] %s track started: %s",
+                    session_id, bridge.last_stats,
+                )
+            elif msg_type == "capture_ended":
+                was_capturing = bool(bridge.capturing)
+                logger.info("[NATIVE-CAPTURE] %s track ended", session_id)
+                if was_capturing and session is not None:
+                    try:
+                        session._schedule_native_capture_restart("track_ended")
+                    except Exception:
+                        logger.debug("[NATIVE-CAPTURE] restart scheduling failed", exc_info=True)
+                bridge.capturing = False
+            elif msg_type == "capture_stopped":
+                bridge.capturing = False
+            elif msg_type == "answer":
+                await bridge.send_viewer({
+                    "type": "native_webrtc_answer",
+                    "sdp": message.get("sdp") or "",
+                    "sdp_type": message.get("sdp_type") or "answer",
+                })
+            elif msg_type == "ice_candidate":
+                await bridge.send_viewer({
+                    "type": "native_webrtc_ice_candidate",
+                    "candidate": message.get("candidate"),
+                })
+            elif msg_type == "stats":
+                stats = message.get("stats") or {}
+                bridge.last_stats = dict(stats)
+                now = time.time()
+                if now - getattr(bridge, "_last_stats_log", 0.0) >= 10.0:
+                    bridge._last_stats_log = now
+                    logger.info(
+                        "[NATIVE-CAPTURE] %s fps=%s size=%sx%s codec=%s "
+                        "encoder=%s limit=%s bitrate=%s",
+                        session_id,
+                        stats.get("framesPerSecond"),
+                        stats.get("frameWidth"),
+                        stats.get("frameHeight"),
+                        stats.get("codec"),
+                        stats.get("encoderImplementation"),
+                        stats.get("qualityLimitationReason"),
+                        stats.get("targetBitrate"),
+                    )
+                await bridge.send_viewer({
+                    "type": "native_capture_stats",
+                    "stats": stats,
+                })
+            elif msg_type in ("peer_state", "ice_state"):
+                state = message.get("state") or ""
+                if msg_type == "peer_state":
+                    await bridge.send_viewer({
+                        "type": "native_capture_peer_state",
+                        "state": state,
+                    })
+                if state in ("failed", "disconnected", "closed"):
+                    logger.warning(
+                        "[NATIVE-CAPTURE] %s %s=%s", session_id, msg_type, state
+                    )
+            elif msg_type in ("error", "ice_error"):
+                text = str(message.get("message") or msg_type)
+                bridge.last_error = text
+                logger.warning("[NATIVE-CAPTURE] %s %s", session_id, text)
+                await bridge.send_viewer({
+                    "type": "native_capture_error",
+                    "message": text,
+                })
+    except WebSocketDisconnect:
+        pass
+    except Exception as exc:
+        logger.debug("[NATIVE-CAPTURE] controller socket closed: %s", exc)
+    finally:
+        if bridge is not None:
+            was_capturing = bool(bridge.capturing)
+            await bridge.detach_controller(websocket)
+            logger.info("[NATIVE-CAPTURE] controller disconnected for %s", session_id)
+            if was_capturing:
+                try:
+                    session = None
+                    if session_manager:
+                        session = await session_manager.get_session(session_id)
+                    if session is not None:
+                        session._schedule_native_capture_restart(
+                            "controller_disconnected", force=True
+                        )
+                except Exception:
+                    logger.debug(
+                        "[NATIVE-CAPTURE] reconnect scheduling failed", exc_info=True
+                    )
+
+
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket):
     """Main WebSocket endpoint for streaming"""
@@ -11711,6 +11896,12 @@ async def websocket_endpoint(websocket: WebSocket):
             )
         except Exception:
             _site_icon = ""
+        try:
+            from native_capture import native_capture_enabled
+            _native_available = bool(native_capture_enabled())
+        except Exception:
+            _native_available = False
+        _native_bridge = getattr(session, "_native_bridge", None)
         await websocket.send_json({
             "type": "session_info",
             "session_id": session_id,
@@ -11722,11 +11913,89 @@ async def websocket_endpoint(websocket: WebSocket):
             "is_desktop_mode": is_desktop_mode,
             "gpu_mode": session_manager.config.use_gpu if session_manager else False,
             "gpu_id": session.gpu_id if hasattr(session, 'gpu_id') else 0,
+            # Production client lane selection: prefer Chrome's native
+            # capture/encode when the automation browser supports it, then
+            # fall back to the existing server WebRTC and WS-binary paths.
+            "native_capture_available": _native_available,
+            "native_capture_active": bool(
+                _native_bridge is not None
+                and getattr(_native_bridge, "capturing", False)
+            ),
         })
         logger.debug("[WS] session_info sent to client: session_id=%s user_id=%s url=%s", session_id, user_id, url)
         # NOTE: Workflow links are handled EARLY before browser creation (pure LPV WS).
         # This fallback is removed per user request: workflow links must NOT open a browser via session_manager.
         # If a workflow link somehow reaches here (e.g. is_hidden or workflow not found), it will be treated as normal streaming.
+
+        async def _start_native_capture_task(payload: Dict[str, Any],
+                                             native_generation: int) -> None:
+            """Run capture acquisition off the input loop, then advertise it.
+
+            ``native_generation`` is sampled when the request is received.  A
+            stop received while this task is queued/running advances the
+            session generation and makes this start a no-op, so it cannot
+            re-open Chrome capture behind the fallback's back.
+            """
+            try:
+                if not _session_connection_is_current():
+                    return
+                # A stop command may already have reserved a newer generation
+                # but still be closing the controller page. Wait for that
+                # cleanup before deciding whether this start is still valid.
+                stop_task = getattr(session, "_native_stop_task", None)
+                if stop_task is not None and not stop_task.done():
+                    try:
+                        await asyncio.wait_for(
+                            asyncio.shield(stop_task), timeout=10.0
+                        )
+                    except asyncio.TimeoutError:
+                        logger.warning(
+                            "[NATIVE-CAPTURE] timed out waiting for stop cleanup"
+                        )
+                        return
+                    except Exception:
+                        pass
+                if native_generation != getattr(session, "_native_generation", 0):
+                    return
+                await websocket.send_json({
+                    "type": "native_capture_status",
+                    "stage": "starting",
+                    "message": "Stopping server encoder and opening Chrome controller…",
+                })
+                result = await session.start_native_capture(
+                    viewer_ws=websocket,
+                    options=dict(payload or {}),
+                    viewer_generation=connection_generation,
+                    expected_native_generation=native_generation,
+                )
+                # A reconnect may have replaced this socket while Chrome was
+                # acquiring the track. The new socket will send its own start
+                # and reuse the live track; do not let this old task drive it.
+                if not _session_connection_is_current():
+                    return
+                if native_generation != getattr(session, "_native_generation", 0):
+                    return
+                await websocket.send_json({
+                    "type": "native_capture_ready",
+                    "session_id": session_id,
+                    "capture": (result or {}).get("capture") or {},
+                    "ice_servers": (result or {}).get("ice_servers") or [],
+                })
+            except Exception as exc:
+                logger.warning(
+                    "[NATIVE-CAPTURE] start failed for %s: %s", session_id, exc
+                )
+                if not _session_connection_is_current():
+                    return
+                if native_generation != getattr(session, "_native_generation", 0):
+                    return
+                try:
+                    await websocket.send_json({
+                        "type": "native_capture_error",
+                        "message": str(exc),
+                    })
+                except Exception:
+                    pass
 
         # Main message loop - connection stays alive naturally with activity
         while True:
@@ -12002,7 +12271,151 @@ async def websocket_endpoint(websocket: WebSocket):
                         "payload": payload,
                     })
 
-                # WebRTC signaling disabled for DOM-capture-only mode
+                # ---- Chrome-native capture trial (isolated from aiortc) ----
+                elif msg_type == 'native_capture_start':
+                    # Sample the epoch synchronously, in message order.  If a
+                    # native_capture_stop follows, this queued start is stale
+                    # even if its task has not run yet.
+                    _native_generation = int(
+                        getattr(session, "_native_generation", 0) or 0
+                    )
+                    asyncio.create_task(
+                        _start_native_capture_task(message, _native_generation)
+                    )
+
+                elif msg_type == 'native_webrtc_offer':
+                    try:
+                        await session.handle_native_webrtc_offer(
+                            sdp=message.get('sdp') or '',
+                            sdp_type=message.get('sdp_type') or 'offer',
+                            options=message,
+                        )
+                    except Exception as native_offer_err:
+                        logger.warning(
+                            "[NATIVE-CAPTURE] offer relay failed for %s: %s",
+                            session_id, native_offer_err,
+                        )
+                        try:
+                            await websocket.send_json({
+                                "type": "native_capture_error",
+                                "message": str(native_offer_err),
+                            })
+                        except Exception:
+                            pass
+
+                elif msg_type == 'native_webrtc_ice_candidate':
+                    try:
+                        await session.handle_native_webrtc_ice(
+                            message.get('candidate')
+                        )
+                    except Exception:
+                        logger.debug(
+                            "[NATIVE-CAPTURE] viewer ICE relay failed", exc_info=True
+                        )
+
+                elif msg_type == 'native_capture_stop':
+                    # Reserve the generation synchronously, in message order.
+                    # A start received after this point must wait for the stop
+                    # task and then run against the new generation; a start
+                    # received before it is stale even if its task runs later.
+                    _stop_generation = int(
+                        getattr(session, "_native_generation", 0) or 0
+                    ) + 1
+                    session._native_generation = _stop_generation
+                    _previous_stop = getattr(session, "_native_stop_task", None)
+
+                    async def _stop_native_task(previous_stop=_previous_stop):
+                        if previous_stop is not None and not previous_stop.done():
+                            try:
+                                await asyncio.wait_for(
+                                    asyncio.shield(previous_stop), timeout=10.0
+                                )
+                            except asyncio.TimeoutError:
+                                logger.warning(
+                                    "[NATIVE-CAPTURE] previous stop still running"
+                                )
+                            except Exception:
+                                pass
+                        try:
+                            # The generation was reserved above so queued
+                            # starts and restarts observe the stop immediately.
+                            await session.stop_native_capture(
+                                advance_generation=False
+                            )
+                        except Exception:
+                            logger.debug(
+                                "[NATIVE-CAPTURE] stop failed", exc_info=True
+                            )
+                        try:
+                            await websocket.send_json({
+                                "type": "native_capture_status",
+                                "stage": "stopped",
+                                "message": "Native capture stopped",
+                            })
+                        except Exception:
+                            pass
+                    session._native_stop_task = asyncio.create_task(
+                        _stop_native_task()
+                    )
+
+                elif msg_type == 'native_capture_client_state':
+                    logger.debug(
+                        "[NATIVE-CAPTURE] %s viewer peer=%s",
+                        session_id, message.get('state'),
+                    )
+
+                # ---- WebRTC signaling for super-sampled CDP screencast ----
+                elif msg_type in ('webrtc_offer', 'offer'):
+                    sdp = message.get('sdp')
+                    if sdp:
+                        try:
+                            answer = await session.handle_webrtc_offer(
+                                sdp=sdp,
+                                sdp_type=message.get('sdp_type') or 'offer',
+                            )
+                            await websocket.send_json({
+                                "type": "webrtc_answer",
+                                "sdp": answer.get("sdp", ""),
+                                "sdp_type": answer.get("type", "answer"),
+                            })
+                        except Exception as webrtc_err:
+                            logger.warning("[WS] WebRTC offer failed: %s", webrtc_err)
+                            try:
+                                await websocket.send_json({
+                                    "type": "webrtc_error",
+                                    "stage": "offer",
+                                    "message": str(webrtc_err),
+                                })
+                            except Exception:
+                                pass
+
+                elif msg_type in ('webrtc_ice_candidate', 'webrtc_ice', 'ice_candidate'):
+                    candidate_data = message.get('candidate')
+                    if isinstance(candidate_data, str):
+                        candidate_data = {
+                            "candidate": candidate_data,
+                            "sdpMid": message.get('sdpMid'),
+                            "sdpMLineIndex": message.get('sdpMLineIndex'),
+                        }
+                    elif isinstance(candidate_data, dict):
+                        candidate_data = dict(candidate_data)
+                        if candidate_data.get('sdpMid') is None:
+                            candidate_data['sdpMid'] = message.get('sdpMid')
+                        if candidate_data.get('sdpMLineIndex') is None:
+                            candidate_data['sdpMLineIndex'] = message.get('sdpMLineIndex')
+                    if candidate_data is not None:
+                        await session.handle_webrtc_ice_candidate(candidate_data)
+
+                elif msg_type in ('stream_nudge', 'webrtc_request_keyframe', 'request_keyframe'):
+                    streamer = getattr(session, '_streamer', None)
+                    if streamer is not None and getattr(streamer, 'is_active', False):
+                        try:
+                            # Nudging includes a short damage-settle wait and
+                            # possibly a still capture; never block the
+                            # WebSocket input loop behind it.
+                            asyncio.create_task(streamer.nudge_repaint())
+                        except Exception:
+                            logger.debug("[WS] stream nudge failed", exc_info=True)
                 
                 elif msg_type == 'sleep':
                     # Client requesting sleep mode
@@ -12013,11 +12426,14 @@ async def websocket_endpoint(websocket: WebSocket):
                     await session.wake()
                 
                 elif msg_type == 'viewport':
-                    # Client sending viewport resize
+                    # Client sending viewport resize. Preserve the current
+                    # DPR when an older caller only sends width/height.
                     new_viewport = {
                         'width': message.get('width', 1920),
                         'height': message.get('height', 1080),
-                        'pixelRatio': message.get('pixelRatio', 1.0)
+                        'pixelRatio': message.get(
+                            'pixelRatio', getattr(session, 'pixel_ratio', 1.0)
+                        )
                     }
                     
                     if hasattr(session, 'handle_resize'):
@@ -12096,6 +12512,15 @@ async def websocket_endpoint(websocket: WebSocket):
     except Exception as e:
         pass
     finally:
+        # Drop only this socket from the native bridge.  The Chrome controller
+        # and capture track may stay alive for a fast reconnect; a new viewer
+        # offer can replace the peer without restarting getDisplayMedia.
+        try:
+            _bridge = getattr(session, "_native_bridge", None) if session else None
+            if _bridge is not None:
+                await _bridge.detach_viewer(websocket)
+        except Exception:
+            pass
         # Mark the durable profile offline only when this socket is still the
         # active connection. A fast reconnect reuses the same stable id; the
         # old socket must not overwrite the new connection's online state.

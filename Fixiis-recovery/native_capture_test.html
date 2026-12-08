@@ -1,0 +1,420 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>FIXI Chrome-native capture trial</title>
+<style>
+  :root{color-scheme:dark;--bg:#0c0f14;--panel:#151a23;--text:#dbe4f2;--muted:#8c9bb1;--accent:#63d69f}
+  *{box-sizing:border-box}
+  html,body{margin:0;width:100%;height:100%;overflow:hidden;background:var(--bg);color:var(--text);font:13px/1.4 system-ui,Segoe UI,sans-serif}
+  #bar{height:54px;display:flex;gap:7px;align-items:center;padding:7px 9px;background:var(--panel);border-bottom:1px solid #273145;overflow:auto}
+  #bar input{background:#0d121a;color:var(--text);border:1px solid #34415b;border-radius:6px;padding:6px 8px;height:32px}
+  #url{flex:1;min-width:200px}
+  #w,#h{width:64px}#dpr{width:58px}
+  button{background:#25324a;color:var(--text);border:1px solid #405171;border-radius:6px;padding:7px 11px;cursor:pointer;white-space:nowrap}
+  button.primary{background:#176243;border-color:#2a9a68;font-weight:700}
+  button:disabled{opacity:.45;cursor:default}
+  #status{margin-left:auto;color:var(--muted);white-space:nowrap}
+  #stage{position:absolute;inset:54px 0 0;background:#000;display:flex;align-items:center;justify-content:center;overflow:hidden}
+  video{display:block;max-width:100%;max-height:100%;width:auto;height:auto;object-fit:contain;background:#000;touch-action:none;outline:none}
+  #stats{position:absolute;left:8px;top:62px;z-index:5;max-width:min(520px,90vw);max-height:calc(100% - 78px);overflow:auto;background:rgba(4,8,14,.82);border:1px solid #2a3850;border-radius:8px;padding:9px 11px;white-space:pre-wrap;font:11px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace;pointer-events:none}
+  #stats.hidden{display:none}
+  #help{position:absolute;right:10px;bottom:8px;z-index:5;color:#8190a7;font-size:11px;background:rgba(4,8,14,.65);padding:4px 7px;border-radius:5px;pointer-events:none}
+</style>
+</head>
+<body>
+<div id="bar">
+  <input id="url" value="https://www.google.com" spellcheck="false" title="Target URL">
+  <input id="w" type="number" min="200" max="7680" value="390" title="Client CSS width">
+  <input id="h" type="number" min="200" max="4320" value="844" title="Client CSS height">
+  <input id="dpr" type="number" min="1" max="4" step="0.25" value="3" title="Client devicePixelRatio">
+  <button id="connect" class="primary">Connect native</button>
+  <button id="reconnect" disabled>Reconnect</button>
+  <button id="stop" disabled>Stop</button>
+  <button id="motion" title="Use the local high-motion benchmark page">Motion</button>
+  <button id="resize" disabled title="Apply width/height/DPR to the running session">Resize</button>
+  <button id="toggleStats">Stats</button>
+  <span id="status">disconnected</span>
+</div>
+<div id="stage"><video id="video" autoplay muted playsinline></video></div>
+<div id="stats"></div>
+<div id="help">click video for input · wheel/keys forwarded · H hides stats</div>
+<script>
+(() => {
+  'use strict';
+
+  const $ = (id) => document.getElementById(id);
+  const video = $('video');
+  const statusEl = $('status');
+  const statsEl = $('stats');
+  const query = new URLSearchParams(location.search);
+
+  if (query.get('url')) $('url').value = query.get('url');
+  if (query.get('w')) $('w').value = query.get('w');
+  if (query.get('h')) $('h').value = query.get('h');
+  if (query.get('dpr')) $('dpr').value = query.get('dpr');
+
+  let ws = null;
+  let pc = null;
+  let sessionId = sessionStorage.getItem('nativeCaptureSessionId') || '';
+  let userId = localStorage.getItem('nativeCaptureUserId') || '';
+  if (!userId) {
+    userId = 'native_' + Math.random().toString(36).slice(2) + Date.now().toString(36);
+    localStorage.setItem('nativeCaptureUserId', userId);
+  }
+  let connected = false;
+  let intentionalClose = false;
+  let pendingRemoteIce = [];
+  let cssWidth = Number($('w').value) || 390;
+  let cssHeight = Number($('h').value) || 844;
+  let dpr = Number($('dpr').value) || 3;
+  let iceServers = [{urls: 'stun:stun.l.google.com:19302'}];
+  let lastControllerStats = {};
+  let peerState = 'new';
+  let captureInfo = null;
+  let lastMouseAt = 0;
+
+  // Presented-frame pacing measured at the actual <video> element.
+  let presentedFrames = 0;
+  let presentedWindow = [];
+  let frameDeltas = [];
+  let lastFrameAt = 0;
+
+  function setStatus(text) {
+    statusEl.textContent = text;
+    console.log('[NATIVE-TEST]', text);
+  }
+
+  function send(payload) {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(payload));
+      return true;
+    }
+    return false;
+  }
+
+  function socketUrl() {
+    return (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws';
+  }
+
+  function cleanupPeer() {
+    pendingRemoteIce = [];
+    if (pc) {
+      try { pc.close(); } catch (e) {}
+      pc = null;
+    }
+    try { video.srcObject = null; } catch (e) {}
+    peerState = 'closed';
+  }
+
+  function connect() {
+    intentionalClose = false;
+    cleanupPeer();
+    cssWidth = Math.max(200, Number($('w').value) || 390);
+    cssHeight = Math.max(200, Number($('h').value) || 844);
+    dpr = Math.max(1, Number($('dpr').value) || 1);
+    sessionStorage.setItem('nativeCaptureViewport', JSON.stringify({w: cssWidth, h: cssHeight, dpr}));
+
+    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+      try { ws.close(); } catch (e) {}
+    }
+    setStatus('connecting…');
+    ws = new WebSocket(socketUrl());
+    ws.onopen = () => {
+      setStatus('initializing browser…');
+      send({
+        type: 'init',
+        url: $('url').value.trim() || 'https://www.google.com',
+        userAgent: navigator.userAgent,
+        is_mobile: cssWidth < 768,
+        viewport: {width: cssWidth, height: cssHeight, pixelRatio: dpr},
+        device_id: userId,
+        user_id: userId,
+        session_id: sessionId || undefined,
+        location: {},
+      });
+    };
+    ws.onmessage = async (event) => {
+      let msg;
+      try { msg = JSON.parse(event.data); } catch (e) { return; }
+      if (!msg || !msg.type) return;
+      try {
+        if (msg.type === 'session_info') {
+          sessionId = msg.session_id || sessionId;
+          sessionStorage.setItem('nativeCaptureSessionId', sessionId);
+          setStatus('requesting Chrome capture…');
+          send({
+            type: 'native_capture_start',
+            frameRate: Number(query.get('fps')) || 60,
+            bitrate: Number(query.get('bitrate')) || 12000000,
+            contentHint: query.get('hint') || 'detail',
+            degradationPreference: query.get('degradation') || 'maintain-resolution',
+            codec: query.get('codec') || 'default',
+          });
+        } else if (msg.type === 'native_capture_status') {
+          setStatus(msg.message || msg.stage || 'native capture working…');
+        } else if (msg.type === 'native_capture_ready') {
+          captureInfo = msg.capture || null;
+          if (msg.ice_servers && msg.ice_servers.length) iceServers = msg.ice_servers;
+          setStatus('capture ready; negotiating direct WebRTC…');
+          await startPeer();
+        } else if (msg.type === 'native_capture_error') {
+          setStatus('ERROR: ' + (msg.message || 'native capture failed'));
+          console.error('[NATIVE-TEST]', msg);
+        } else if (msg.type === 'native_webrtc_answer') {
+          if (!pc) return;
+          await pc.setRemoteDescription({
+            type: msg.sdp_type || 'answer',
+            sdp: msg.sdp,
+          });
+          for (const candidate of pendingRemoteIce.splice(0)) {
+            try { await pc.addIceCandidate(candidate); } catch (e) {}
+          }
+        } else if (msg.type === 'native_webrtc_ice_candidate') {
+          const candidate = msg.candidate;
+          if (candidate === null || candidate === undefined) return;
+          if (pc && pc.remoteDescription) {
+            try { await pc.addIceCandidate(candidate); } catch (e) {}
+          } else {
+            pendingRemoteIce.push(candidate);
+          }
+        } else if (msg.type === 'native_capture_stats') {
+          lastControllerStats = msg.stats || {};
+          if (lastControllerStats.track && lastControllerStats.track.width) {
+            captureInfo = Object.assign({}, captureInfo || {}, lastControllerStats.track);
+          }
+        } else if (msg.type === 'native_capture_peer_state') {
+          peerState = msg.state || peerState;
+        } else if (msg.type === 'error') {
+          setStatus('server error: ' + (msg.message || 'unknown'));
+        }
+      } catch (e) {
+        console.error('[NATIVE-TEST] message failed', e);
+        setStatus('client error: ' + e);
+      }
+    };
+    ws.onclose = () => {
+      connected = false;
+      $('stop').disabled = true;
+      $('reconnect').disabled = false;
+      $('resize').disabled = true;
+      setStatus('disconnected');
+    };
+    ws.onerror = () => setStatus('websocket error');
+    $('stop').disabled = false;
+    $('reconnect').disabled = false;
+    $('resize').disabled = false;
+  }
+
+  async function startPeer() {
+    cleanupPeer();
+    pc = new RTCPeerConnection({iceServers, iceCandidatePoolSize: 4});
+    pc.onicecandidate = (event) => {
+      send({
+        type: 'native_webrtc_ice_candidate',
+        candidate: event.candidate ? event.candidate.toJSON() : null,
+      });
+    };
+    pc.ontrack = (event) => {
+      if (event.streams && event.streams[0]) video.srcObject = event.streams[0];
+      else {
+        const stream = new MediaStream();
+        stream.addTrack(event.track);
+        video.srcObject = stream;
+      }
+      video.play().catch(() => {});
+      setStatus('receiving Chrome track');
+    };
+    pc.onconnectionstatechange = () => {
+      peerState = pc ? pc.connectionState : 'closed';
+      setStatus('WebRTC ' + peerState);
+      send({type: 'native_capture_client_state', state: peerState});
+    };
+    pc.oniceconnectionstatechange = () => {
+      if (pc) console.log('[NATIVE-TEST] ICE', pc.iceConnectionState);
+    };
+    pc.addTransceiver('video', {direction: 'recvonly'});
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    send({
+      type: 'native_webrtc_offer',
+      sdp: pc.localDescription.sdp,
+      sdp_type: pc.localDescription.type,
+      codec: query.get('codec') || 'default',
+    });
+  }
+
+  // ---- Input forwarding (coordinates are remote CSS pixels) -------------
+  function mapPoint(clientX, clientY) {
+    const rect = video.getBoundingClientRect();
+    const intrinsicW = video.videoWidth || (cssWidth * dpr);
+    const intrinsicH = video.videoHeight || (cssHeight * dpr);
+    const aspect = intrinsicW / Math.max(1, intrinsicH);
+    let contentW = rect.width;
+    let contentH = rect.height;
+    if (contentW / Math.max(1, contentH) > aspect) contentW = contentH * aspect;
+    else contentH = contentW / aspect;
+    const left = rect.left + (rect.width - contentW) / 2;
+    const top = rect.top + (rect.height - contentH) / 2;
+    const x = Math.max(0, Math.min(cssWidth, Math.round((clientX - left) / Math.max(1, contentW) * cssWidth)));
+    const y = Math.max(0, Math.min(cssHeight, Math.round((clientY - top) / Math.max(1, contentH) * cssHeight)));
+    return {x, y};
+  }
+
+  function mousePayload(subtype, event, extra) {
+    const p = mapPoint(event.clientX, event.clientY);
+    return Object.assign({
+      type: 'input', subtype,
+      x: p.x, y: p.y,
+      button: event.button === undefined ? 0 : event.button,
+      buttons: event.buttons || 0,
+    }, extra || {});
+  }
+
+  video.addEventListener('pointerdown', (e) => {
+    if (!connected && !(ws && ws.readyState === WebSocket.OPEN)) return;
+    e.preventDefault();
+    try { video.setPointerCapture(e.pointerId); } catch (err) {}
+    send(mousePayload('mousedown', e));
+  }, {passive: false});
+  video.addEventListener('pointermove', (e) => {
+    if (!(ws && ws.readyState === WebSocket.OPEN)) return;
+    const now = performance.now();
+    if (now - lastMouseAt < 12) return;
+    lastMouseAt = now;
+    send(mousePayload('mousemove', e));
+  }, {passive: true});
+  video.addEventListener('pointerup', (e) => {
+    e.preventDefault();
+    send(mousePayload('mouseup', e));
+    try { video.releasePointerCapture(e.pointerId); } catch (err) {}
+  }, {passive: false});
+  video.addEventListener('pointercancel', (e) => send(mousePayload('mouseup', e)), {passive: true});
+  video.addEventListener('wheel', (e) => {
+    if (!(ws && ws.readyState === WebSocket.OPEN)) return;
+    e.preventDefault();
+    const p = mapPoint(e.clientX, e.clientY);
+    send({type: 'input', subtype: 'wheel', x: p.x, y: p.y,
+          deltaX: e.deltaX, deltaY: e.deltaY, deltaMode: e.deltaMode});
+  }, {passive: false});
+  video.addEventListener('contextmenu', (e) => e.preventDefault());
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'h' || e.key === 'H') {
+      if (!e.ctrlKey && !e.metaKey && !e.altKey
+          && !/INPUT|TEXTAREA|SELECT/.test((e.target && e.target.tagName) || '')) {
+        statsEl.classList.toggle('hidden');
+        return;
+      }
+    }
+    if (!(ws && ws.readyState === WebSocket.OPEN)) return;
+    if (/INPUT|TEXTAREA|SELECT/.test((e.target && e.target.tagName) || '')) return;
+    if (e.ctrlKey && (e.key === 'r' || e.key === 'R')) e.preventDefault();
+    send({type: 'input', subtype: 'keydown', key: e.key, code: e.code,
+          modifiers: {shift: e.shiftKey, ctrl: e.ctrlKey, alt: e.altKey, meta: e.metaKey}});
+  }, {passive: false});
+  document.addEventListener('keyup', (e) => {
+    if (!(ws && ws.readyState === WebSocket.OPEN)) return;
+    if (/INPUT|TEXTAREA|SELECT/.test((e.target && e.target.tagName) || '')) return;
+    send({type: 'input', subtype: 'keyup', key: e.key, code: e.code});
+  }, {passive: true});
+
+  // ---- Actual presented-frame pacing and playback stats -----------------
+  function frameCallback(now) {
+    presentedFrames += 1;
+    presentedWindow.push(now);
+    if (lastFrameAt) {
+      frameDeltas.push(now - lastFrameAt);
+      if (frameDeltas.length > 240) frameDeltas.shift();
+    }
+    lastFrameAt = now;
+    if (video.requestVideoFrameCallback) video.requestVideoFrameCallback(frameCallback);
+  }
+  if (video.requestVideoFrameCallback) video.requestVideoFrameCallback(frameCallback);
+
+  function percentile(values, p) {
+    if (!values.length) return 0;
+    const sorted = values.slice().sort((a, b) => a - b);
+    return sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * p))];
+  }
+
+  setInterval(async () => {
+    const now = performance.now();
+    presentedWindow = presentedWindow.filter(t => now - t <= 1000);
+    let inbound = null;
+    let pair = null;
+    if (pc) {
+      try {
+        const report = await pc.getStats();
+        report.forEach((item) => {
+          if (item.type === 'inbound-rtp'
+              && (item.kind === 'video' || item.mediaType === 'video')) inbound = item;
+          if (item.type === 'candidate-pair'
+              && (item.nominated || item.selected)) pair = item;
+        });
+      } catch (e) {}
+    }
+    let quality = {};
+    try { quality = video.getVideoPlaybackQuality() || {}; } catch (e) {}
+    const deltas = frameDeltas.slice();
+    const avg = deltas.length ? deltas.reduce((a, b) => a + b, 0) / deltas.length : 0;
+    const recent = presentedWindow.length;
+    const lines = [
+      `session: ${sessionId || '-'}`,
+      `capture: ${captureInfo ? `${captureInfo.width}x${captureInfo.height} @ ${captureInfo.frameRate || '?'}fps` : '-'}`,
+      `track: ${video.videoWidth || 0}x${video.videoHeight || 0}  css=${cssWidth}x${cssHeight} dpr=${dpr}`,
+      `webrtc: ${peerState} / ICE ${pc ? pc.iceConnectionState : '-'} / controller ${lastControllerStats.peerState || '-'}`,
+      `codec: ${lastControllerStats.codec || '-'}  encoder: ${lastControllerStats.encoderImplementation || '-'}`,
+      `presented: ${recent} fps  frame-time avg=${avg.toFixed(1)}ms p95=${percentile(deltas, .95).toFixed(1)}ms max=${Math.max(0, ...deltas).toFixed(1)}ms`,
+      `decoded: ${inbound ? (inbound.framesPerSecond || 0).toFixed(1) : '0'} fps  frames=${inbound ? inbound.framesDecoded || 0 : 0} dropped=${inbound ? inbound.framesDropped || 0 : 0}`,
+      `encoded: ${lastControllerStats.framesPerSecond || 0} fps  frames=${lastControllerStats.framesEncoded || 0} sent=${lastControllerStats.framesSent || 0}`,
+      `bitrate: out=${((lastControllerStats.targetBitrate || 0) / 1e6).toFixed(2)}Mbps available=${((lastControllerStats.availableOutgoingBitrate || pair?.availableOutgoingBitrate || 0) / 1e6).toFixed(2)}Mbps`,
+      `rtt: ${((lastControllerStats.rtt || pair?.currentRoundTripTime || 0) * 1000).toFixed(1)}ms  jitter=${((inbound?.jitter || 0) * 1000).toFixed(1)}ms`,
+      `loss: packets=${inbound?.packetsLost || 0} nack=${lastControllerStats.nackCount || 0} pli=${lastControllerStats.pliCount || 0} fir=${lastControllerStats.firCount || 0}`,
+      `encoder-limit: ${lastControllerStats.qualityLimitationReason || '-'}  encodeTime=${(lastControllerStats.totalEncodeTime || 0).toFixed(2)}s`,
+      `playback: dropped=${quality.droppedVideoFrames || 0}/${quality.totalVideoFrames || 0} freezes=${inbound?.freezeCount || 0}`,
+    ];
+    statsEl.textContent = lines.join('\n');
+  }, 500);
+
+  $('connect').addEventListener('click', connect);
+  $('reconnect').addEventListener('click', () => {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      setStatus('renegotiating…');
+      send({type: 'native_capture_start'});
+    } else connect();
+  });
+  $('stop').addEventListener('click', () => {
+    intentionalClose = true;
+    send({type: 'native_capture_stop'});
+    cleanupPeer();
+    if (ws) { try { ws.close(); } catch (e) {} }
+    connected = false;
+    $('stop').disabled = true;
+    $('resize').disabled = true;
+    setStatus('stopped');
+  });
+  $('toggleStats').addEventListener('click', () => statsEl.classList.toggle('hidden'));
+  $('motion').addEventListener('click', () => {
+    $('url').value = location.origin + '/native-capture/motion';
+  });
+  $('resize').addEventListener('click', () => {
+    cssWidth = Math.max(200, Number($('w').value) || cssWidth);
+    cssHeight = Math.max(200, Number($('h').value) || cssHeight);
+    dpr = Math.max(1, Number($('dpr').value) || dpr);
+    send({type: 'viewport', width: cssWidth, height: cssHeight, pixelRatio: dpr});
+    setStatus(`requested ${cssWidth}x${cssHeight} CSS @ ${dpr}x DPR`);
+  });
+
+  // Mark connected for input after the socket is usable.  The handler remains
+  // permissive so early pointer events are never silently swallowed.
+  setInterval(() => {
+    connected = !!(ws && ws.readyState === WebSocket.OPEN);
+  }, 250);
+
+  if (query.get('autoconnect') === '1') connect();
+})();
+</script>
+</body>
+</html>

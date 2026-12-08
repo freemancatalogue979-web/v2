@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>FIXI motion target</title>
+<style>
+  html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#10141d;color:#fff;font:16px/1.35 system-ui,sans-serif}
+  canvas{display:block;width:100vw;height:100vh}
+  #hud{position:fixed;left:14px;top:12px;text-shadow:0 2px 4px #000;pointer-events:none}
+  #fps{font-size:30px;font-weight:800}
+  #meta{opacity:.85}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hud"><div id="fps">-- fps</div><div id="meta"></div></div>
+<script>
+(() => {
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d', {alpha: false});
+  const fpsEl = document.getElementById('fps');
+  const metaEl = document.getElementById('meta');
+  let frames = 0;
+  let last = performance.now();
+  let shown = 0;
+  let x = 0;
+  let direction = 1;
+  function resize() {
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = Math.max(1, Math.round(innerWidth * dpr));
+    canvas.height = Math.max(1, Math.round(innerHeight * dpr));
+    metaEl.textContent = `${innerWidth}x${innerHeight} CSS · DPR ${dpr} · surface ${canvas.width}x${canvas.height}`;
+  }
+  addEventListener('resize', resize);
+  resize();
+  function draw(now) {
+    const w = canvas.width, h = canvas.height;
+    const dpr = window.devicePixelRatio || 1;
+    ctx.fillStyle = '#10141d';
+    ctx.fillRect(0, 0, w, h);
+    const boxW = 150 * dpr, boxH = 150 * dpr;
+    x += direction * 7 * dpr;
+    if (x + boxW >= w) { x = w - boxW; direction = -1; }
+    if (x <= 0) { x = 0; direction = 1; }
+    const y = (h - boxH) / 2 + Math.sin(now / 280) * (h * 0.18);
+    const gradient = ctx.createLinearGradient(x, y, x + boxW, y + boxH);
+    gradient.addColorStop(0, '#48d597');
+    gradient.addColorStop(1, '#4a8dff');
+    ctx.fillStyle = gradient;
+    ctx.fillRect(x, y, boxW, boxH);
+    ctx.fillStyle = '#fff';
+    ctx.font = `${Math.round(22 * dpr)}px system-ui`;
+    ctx.fillText(`frame ${frames}`, 18 * dpr, h - 24 * dpr);
+    frames++;
+    if (now - last >= 500) {
+      shown = frames * 1000 / (now - last);
+      fpsEl.textContent = `${shown.toFixed(1)} fps`;
+      frames = 0;
+      last = now;
+    }
+    requestAnimationFrame(draw);
+  }
+  requestAnimationFrame(draw);
+})();
+</script>
+</body>
+</html>

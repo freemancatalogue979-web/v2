@@ -1,0 +1,394 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>FIXI Native Capture Controller</title>
+<style>
+  html,body{margin:0;background:#101216;color:#d7dde8;font:13px/1.45 ui-monospace,SFMono-Regular,Consolas,monospace}
+  #wrap{padding:14px;max-width:760px}
+  #state{font-weight:700;color:#7ee2a8}
+  #log{white-space:pre-wrap;word-break:break-word;color:#9aa7ba;margin-top:10px;max-height:70vh;overflow:auto}
+</style>
+</head>
+<body>
+<div id="wrap">
+  <div id="state">starting controller…</div>
+  <div id="log"></div>
+</div>
+<script>
+(() => {
+  'use strict';
+
+  const query = new URLSearchParams(location.search);
+  const sessionId = query.get('session_id') || '';
+  const token = query.get('token') || '';
+  const stateEl = document.getElementById('state');
+  const logEl = document.getElementById('log');
+
+  let ws = null;
+  let reconnectTimer = null;
+  let intentionallyClosed = false;
+  let stream = null;
+  let pc = null;
+  let statsTimer = null;
+  let startOptions = {};
+
+  function line(text) {
+    const stamp = new Date().toISOString().slice(11, 23);
+    logEl.textContent += `[${stamp}] ${text}\n`;
+    logEl.scrollTop = logEl.scrollHeight;
+    console.log('[NATIVE-CONTROLLER]', text);
+  }
+
+  function setState(text) {
+    stateEl.textContent = text;
+    line(text);
+  }
+
+  function send(payload) {
+    try {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify(payload));
+        return true;
+      }
+    } catch (e) {
+      line('send failed: ' + e);
+    }
+    return false;
+  }
+
+  function signalingUrl() {
+    const scheme = location.protocol === 'https:' ? 'wss://' : 'ws://';
+    return scheme + location.host + '/ws/native-capture'
+      + '?session_id=' + encodeURIComponent(sessionId)
+      + '&token=' + encodeURIComponent(token);
+  }
+
+  function connect() {
+    if (intentionallyClosed) return;
+    try {
+      ws = new WebSocket(signalingUrl());
+    } catch (e) {
+      setState('signaling URL failed: ' + e);
+      return;
+    }
+    ws.onopen = () => {
+      setState('signaling connected; waiting for capture request');
+      send({type: 'ready', session_id: sessionId});
+    };
+    ws.onmessage = async (event) => {
+      let msg;
+      try { msg = JSON.parse(event.data); } catch (e) { return; }
+      if (!msg || !msg.type) return;
+      try {
+        if (msg.type === 'offer') {
+          await handleOffer(msg);
+        } else if (msg.type === 'ice_candidate') {
+          await handleRemoteIce(msg.candidate);
+        } else if (msg.type === 'stop') {
+          releaseCapture(true);
+          setState('capture stopped by server');
+        }
+      } catch (e) {
+        const text = (e && e.message) ? e.message : String(e);
+        line('message handling failed: ' + text);
+        send({type: 'error', message: text});
+      }
+    };
+    ws.onclose = () => {
+      setState('signaling disconnected');
+      if (!intentionallyClosed) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = setTimeout(connect, 800);
+      }
+    };
+    ws.onerror = () => line('signaling websocket error');
+  }
+
+  function stopStats() {
+    if (statsTimer) {
+      clearInterval(statsTimer);
+      statsTimer = null;
+    }
+  }
+
+  function releaseCapture(notify) {
+    stopStats();
+    if (pc) {
+      try { pc.close(); } catch (e) {}
+      pc = null;
+    }
+    if (stream) {
+      for (const track of stream.getTracks()) {
+        try { track.onended = null; track.stop(); } catch (e) {}
+      }
+      stream = null;
+    }
+    if (notify) send({type: 'capture_stopped'});
+  }
+
+  function safeTrackSettings(track) {
+    let settings = {};
+    try { settings = track.getSettings() || {}; } catch (e) {}
+    return {
+      width: settings.width || 0,
+      height: settings.height || 0,
+      frameRate: settings.frameRate || 0,
+      displaySurface: settings.displaySurface || '',
+      deviceId: settings.deviceId || '',
+    };
+  }
+
+  async function applySenderParameters(sender, options) {
+    if (!sender || !sender.getParameters || !sender.setParameters) return;
+    try {
+      const params = sender.getParameters();
+      if (!params.encodings || !params.encodings.length) params.encodings = [{}];
+      const encoding = params.encodings[0];
+      encoding.maxBitrate = Math.max(100000, Number(options.bitrate) || 12000000);
+      encoding.maxFramerate = Math.max(1, Number(options.frameRate) || 60);
+      encoding.scaleResolutionDownBy = 1;
+      encoding.networkPriority = 'high';
+      encoding.priority = 'high';
+      const degradation = options.degradationPreference || 'maintain-resolution';
+      try { params.degradationPreference = degradation; } catch (e) {}
+      await sender.setParameters(params);
+      line('sender parameters: ' + JSON.stringify({
+        maxBitrate: encoding.maxBitrate,
+        maxFramerate: encoding.maxFramerate,
+        scaleResolutionDownBy: encoding.scaleResolutionDownBy,
+        degradationPreference: degradation,
+      }));
+    } catch (e) {
+      line('setParameters failed (continuing): ' + e);
+    }
+  }
+
+  function applyCodecPreference(preferred) {
+    if (!pc || !preferred || preferred === 'default') return;
+    if (!RTCRtpSender.getCapabilities || !RTCRtpTransceiver.prototype.setCodecPreferences) return;
+    try {
+      const caps = RTCRtpSender.getCapabilities('video');
+      if (!caps || !caps.codecs || !caps.codecs.length) return;
+      const family = 'video/' + String(preferred).toLowerCase();
+      const primary = caps.codecs.filter(c => (c.mimeType || '').toLowerCase() === family);
+      if (!primary.length) return;
+      const rest = caps.codecs.filter(c => (c.mimeType || '').toLowerCase() !== family);
+      for (const transceiver of pc.getTransceivers()) {
+        if (transceiver.sender && transceiver.sender.track
+            && transceiver.sender.track.kind === 'video') {
+          try { transceiver.setCodecPreferences(primary.concat(rest)); } catch (e) {}
+        }
+      }
+    } catch (e) {
+      line('codec preference skipped: ' + e);
+    }
+  }
+
+  async function handleOffer(msg) {
+    if (!stream || !stream.getVideoTracks().length) {
+      throw new Error('offer arrived before a capture track exists');
+    }
+    if (pc) {
+      try { pc.close(); } catch (e) {}
+      pc = null;
+    }
+
+    const options = msg.options || {};
+    const iceServers = (options.iceServers && options.iceServers.length)
+      ? options.iceServers
+      : (startOptions.iceServers || []);
+    pc = new RTCPeerConnection({iceServers, iceCandidatePoolSize: 4});
+
+    pc.onicecandidate = (event) => {
+      send({
+        type: 'ice_candidate',
+        candidate: event.candidate ? event.candidate.toJSON() : null,
+      });
+    };
+    pc.onicecandidateerror = (event) => {
+      send({
+        type: 'ice_error',
+        message: `ICE candidate error ${event.errorCode || ''}: ${event.errorText || ''}`,
+      });
+    };
+    pc.onconnectionstatechange = () => {
+      const state = pc ? pc.connectionState : 'closed';
+      setState('peer connection: ' + state);
+      send({type: 'peer_state', state});
+    };
+    pc.oniceconnectionstatechange = () => {
+      const state = pc ? pc.iceConnectionState : 'closed';
+      line('ICE state: ' + state);
+      send({type: 'ice_state', state});
+    };
+
+    const track = stream.getVideoTracks()[0];
+    const sender = pc.addTrack(track, stream);
+    applyCodecPreference(options.codec || 'default');
+    await applySenderParameters(sender, options);
+
+    await pc.setRemoteDescription({
+      type: msg.sdp_type || 'offer',
+      sdp: msg.sdp,
+    });
+    // Re-applying after setRemoteDescription covers transceivers that were
+    // matched/recycled from the remote offer's m-line.
+    applyCodecPreference(options.codec || 'default');
+
+    const answer = await pc.createAnswer();
+    await pc.setLocalDescription(answer);
+    send({
+      type: 'answer',
+      sdp: pc.localDescription.sdp,
+      sdp_type: pc.localDescription.type,
+    });
+    setState('answer sent; waiting for viewer ICE');
+    startStats();
+  }
+
+  async function handleRemoteIce(candidate) {
+    if (!pc || candidate === null || candidate === undefined) return;
+    try {
+      await pc.addIceCandidate(candidate);
+    } catch (e) {
+      line('remote ICE candidate failed: ' + e);
+    }
+  }
+
+  function startStats() {
+    stopStats();
+    statsTimer = setInterval(async () => {
+      if (!pc) return;
+      try {
+        const report = await pc.getStats();
+        const codecs = {};
+        let outbound = null;
+        let pair = null;
+        report.forEach((item) => {
+          if (item.type === 'codec') codecs[item.id] = item;
+          if (item.type === 'outbound-rtp'
+              && (item.kind === 'video' || item.mediaType === 'video')
+              && !item.isRemote) outbound = item;
+          if (item.type === 'candidate-pair'
+              && (item.nominated || item.selected) && !item.isRemote) pair = item;
+        });
+        if (!outbound) return;
+        const codec = codecs[outbound.codecId] || {};
+        const track = stream && stream.getVideoTracks ? stream.getVideoTracks()[0] : null;
+        send({
+          type: 'stats',
+          stats: {
+            framesEncoded: outbound.framesEncoded || 0,
+            framesSent: outbound.framesSent || 0,
+            bytesSent: outbound.bytesSent || 0,
+            frameWidth: outbound.frameWidth || 0,
+            frameHeight: outbound.frameHeight || 0,
+            framesPerSecond: outbound.framesPerSecond || 0,
+            totalEncodeTime: outbound.totalEncodeTime || 0,
+            totalPacketSendDelay: outbound.totalPacketSendDelay || 0,
+            qualityLimitationReason: outbound.qualityLimitationReason || '',
+            encoderImplementation: outbound.encoderImplementation || '',
+            codec: codec.mimeType || '',
+            nackCount: outbound.nackCount || 0,
+            pliCount: outbound.pliCount || 0,
+            firCount: outbound.firCount || 0,
+            retransmittedBytesSent: outbound.retransmittedBytesSent || 0,
+            targetBitrate: outbound.targetBitrate || 0,
+            rtt: pair ? (pair.currentRoundTripTime || 0) : 0,
+            availableOutgoingBitrate: pair ? (pair.availableOutgoingBitrate || 0) : 0,
+            track: track ? safeTrackSettings(track) : {},
+            peerState: pc.connectionState,
+            iceState: pc.iceConnectionState,
+          },
+        });
+      } catch (e) {
+        line('stats collection failed: ' + e);
+      }
+    }, 1000);
+  }
+
+  window.startNativeCapture = async function(options) {
+    startOptions = Object.assign({}, options || {});
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
+      const message = 'getDisplayMedia is unavailable in this controller context '
+        + '(secure-context/HTTP policy or Chrome launch switches missing)';
+      setState(message);
+      return {ok: false, error: message};
+    }
+
+    // A restart replaces the previous track and peer.  The server will send a
+    // fresh offer after this call resolves.
+    releaseCapture(false);
+    setState('requesting automatic tab source…');
+
+    const frameRate = Math.max(1, Number(startOptions.frameRate) || 60);
+    const captureWidth = Math.max(0, Number(startOptions.captureWidth) || 0);
+    const captureHeight = Math.max(0, Number(startOptions.captureHeight) || 0);
+    const videoConstraints = {
+      displaySurface: 'browser',
+      frameRate: {ideal: frameRate, max: frameRate},
+    };
+    // Ideal dimensions request the tab's real physical surface without
+    // capping it: when the operator resizes/DPR-changes the tab, the live
+    // track must be free to follow the new size.
+    if (captureWidth > 0) videoConstraints.width = {ideal: captureWidth};
+    if (captureHeight > 0) videoConstraints.height = {ideal: captureHeight};
+    let media;
+    let pickerTimer = null;
+    try {
+      const captureRequest = navigator.mediaDevices.getDisplayMedia({
+        audio: false,
+        video: videoConstraints,
+        preferCurrentTab: false,
+        selfBrowserSurface: 'include',
+        surfaceSwitching: 'exclude',
+        monitorTypeSurfaces: 'exclude',
+        systemAudio: 'exclude',
+      });
+      const pickerTimeout = new Promise((_, reject) => {
+        pickerTimer = setTimeout(() => reject(new Error(
+          'getDisplayMedia timed out waiting for the automatic tab source; '
+          + 'the Chrome launch switches may be missing'
+        )), 12000);
+      });
+      media = await Promise.race([captureRequest, pickerTimeout]);
+    } catch (e) {
+      const message = (e && (e.message || e.name)) ? `${e.name || 'Error'}: ${e.message || ''}` : String(e);
+      setState('getDisplayMedia failed: ' + message);
+      return {ok: false, error: message};
+    }
+
+    if (pickerTimer) clearTimeout(pickerTimer);
+    stream = media;
+    const tracks = media.getVideoTracks();
+    if (!tracks.length) {
+      releaseCapture(false);
+      return {ok: false, error: 'getDisplayMedia returned no video track'};
+    }
+    const track = tracks[0];
+    try { track.contentHint = startOptions.contentHint || 'detail'; } catch (e) {}
+    track.onended = () => {
+      setState('capture track ended by Chrome/tab close');
+      send({type: 'capture_ended'});
+      releaseCapture(false);
+    };
+
+    const settings = safeTrackSettings(track);
+    setState(`capturing ${settings.width}x${settings.height} @ ${settings.frameRate || '?'}fps`);
+    send({type: 'capture_started', settings});
+    return {ok: true, settings};
+  };
+
+  window.addEventListener('beforeunload', () => {
+    intentionallyClosed = true;
+    releaseCapture(true);
+    try { if (ws) ws.close(); } catch (e) {}
+  });
+
+  connect();
+})();
+</script>
+</body>
+</html>

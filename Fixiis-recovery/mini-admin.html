@@ -1843,6 +1843,10 @@ async function loadAudit(cid){
     const r = await get('/api/lpv/audit/' + encodeURIComponent(cid) + '?limit=60');
     S.audit = r.events || [];
   } catch(e){ S.audit = []; }
+  // A delayed audit refresh can resolve after the panel document has been
+  // torn down (test harnesses and rapid operator navigation). Never paint
+  // into a detached/closed document.
+  if (typeof document === 'undefined' || !document) return;
   if(S.selected === cid) paintAudit();
 }
 

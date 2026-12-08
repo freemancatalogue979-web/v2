@@ -47,9 +47,14 @@ logger = logging.getLogger(__name__)
 
 try:  # render scale every live stream uses (see config.stream_dpr)
     from config import stream_dpr as _stream_dpr
+    from config import supersample_scale as _supersample_scale
 except Exception:  # pragma: no cover - config is always importable in app runs
     def _stream_dpr() -> float:
         return 2.0
+
+    def _supersample_scale(pixel_ratio=None, is_mobile: bool = False,
+                           css_width: int = 0, css_height: int = 0, **_kw) -> int:
+        return 3 if is_mobile else 2
 
 _EXIT_CLEANUP_DONE = False
 
@@ -787,7 +792,7 @@ class XvfbManager:
                     # the real reason (permissions, stale display, missing
                     # extension, etc.) without buffering normal stdout.
                     proc = await asyncio.create_subprocess_exec(
-                        'Xvfb', f':{d}', '-screen', '0', '1920x1080x24', '-ac',
+                        'Xvfb', f':{d}', '-screen', '0', '3840x3840x24', '-ac',
                         stdout=asyncio.subprocess.DEVNULL,
                         stderr=asyncio.subprocess.PIPE,
                     )
@@ -2400,6 +2405,14 @@ class DirectChromeLauncher:
         elif visible_window and width and height:
             flags += [f'--window-size={int(width)},{int(height)}', '--window-position=0,0']
 
+        # Chrome-native capture trial (isolated direct-to-viewer lane).  The
+        # switches are inert until the controller calls getDisplayMedia.
+        try:
+            from native_capture import native_capture_chrome_args
+            flags += native_capture_chrome_args()
+        except Exception:
+            logger.debug("[NATIVE-CAPTURE] launch-arg helper unavailable", exc_info=True)
+
         if hide_scrollbars is None:
             hide_scrollbars = os.environ.get('BM_HIDE_SCROLLBARS', '0') in ('1', 'true', 'yes')
         if hide_scrollbars:
@@ -2605,11 +2618,10 @@ class DirectChromeLauncher:
             "--remote-debugging-address=127.0.0.1",
             f"--user-data-dir={profile_dir}",
         ]
-        # RENDER SCALE: the surface rasterises at CSS x DPR. Without this
-        # flag a headed/Xvfb Chrome renders a 1x surface and the screencast
-        # (which Chrome never upscales) can only ever be soft.
-        if abs(float(device_scale_factor) - 1.0) > 1e-6:
-            args.append("--force-device-scale-factor=" + ("%g" % float(device_scale_factor)))
+        # RENDER SCALE: the surface rasterises at CSS x client DPR.  Always
+        # pass the flag, including 1.0: on a 125%-scaled Windows host Chrome
+        # would otherwise inherit the host's DPR instead of the client's.
+        args.append("--force-device-scale-factor=" + ("%g" % float(device_scale_factor)))
 
         if not is_headless_effective:
             # A normal browser window (a real user's browser window).
@@ -2808,9 +2820,13 @@ class BrowserManager:
             f"({resolved['reason']})"
         )
         
-        # CRITICAL: Check Playwright installation on Windows
+        # CRITICAL: Check Playwright installation on Windows.  When the
+        # SeleniumBase backend owns the browser, this check is actively
+        # harmful: it launches a second, unused Playwright Chromium on every
+        # boot (and logs a scary error when that optional browser is absent)
+        # even though the SB/CDP session will serve the user.
         import platform
-        if platform.system() == 'Windows':
+        if platform.system() == 'Windows' and not _sb_owns_display:
             logger.debug("=" * 60)
             logger.debug("WINDOWS DETECTED - Checking Playwright installation...")
             self._check_playwright_installation()
@@ -2819,27 +2835,33 @@ class BrowserManager:
         logger.debug(f"BrowserManager initialized - Direct Chrome: {self.use_direct_chrome}")
     
     async def _check_playwright_installation_async(self):
-        """Check if Playwright and browsers are properly installed on Windows (async version)"""
+        """Check the Playwright browser binary without launching a browser.
+
+        The old check launched a complete throwaway Chromium during every
+        BrowserManager construction.  On Windows that added a cold browser
+        start to the real one and looked like an extra empty Chrome window.
+        Checking the executable path catches the same missing-browser install
+        without touching the user's live session.
+        """
         try:
+            from pathlib import Path
             from playwright.async_api import async_playwright
-            
-            logger.debug(f"[CHECK] Playwright async module imported successfully")
-            
-            # Try to start Playwright and check for Chromium
+
+            logger.debug("[CHECK] Playwright async module imported successfully")
             async with async_playwright() as p:
-                logger.debug(f"[CHECK] Async Playwright started successfully")
-                
-                # Check if chromium is available
-                try:
-                    # Try to launch a temporary browser to verify installation
-                    browser = await p.chromium.launch(headless=True)
-                    browser_type = browser.browser_type
-                    await browser.close()
-                    logger.debug(f"[CHECK] Chromium launched successfully - Browser type: {browser_type.name}")
-                except Exception as e:
-                    logger.error(f"[CHECK] Chromium launch failed: {e}")
-                    logger.error("FIX: Run 'playwright install chromium' to install browser binaries")
-                    logger.error("Or run: python -m playwright install chromium")
+                executable = Path(p.chromium.executable_path)
+                if executable.is_file():
+                    logger.debug(
+                        "[CHECK] Playwright chromium is installed: %s", executable
+                    )
+                    return
+                logger.error(
+                    "[CHECK] Playwright chromium executable is missing: %s", executable
+                )
+                logger.error(
+                    "FIX: Run '.venv\\Scripts\\python.exe -m playwright install chromium' "
+                    "on Windows, or 'python -m playwright install chromium' elsewhere"
+                )
         except ImportError as e:
             logger.error(f"[CHECK] Playwright not installed: {e}")
             logger.error("FIX: Run 'pip install playwright' then 'playwright install chromium'")
@@ -3080,7 +3102,15 @@ class BrowserManager:
             # media queries are unaffected) but the surface renders at
             # CSS x DPR, so screencast frames and screenshots carry real
             # pixels instead of being upscaled - and blurred - by the panel.
-            device_scale_factor = _stream_dpr()
+            # The client's CSS viewport and devicePixelRatio are authoritative:
+            # layout stays in CSS pixels while the compositor surface uses the
+            # same DPR as the user's real browser.
+            device_scale_factor = float(_supersample_scale(
+                pixel_ratio=pixel_ratio,
+                is_mobile=is_mobile,
+                css_width=viewport_width,
+                css_height=viewport_height,
+            ))
             logger.debug(
                 f"Render scale: Layout={viewport_width}x{viewport_height} CSS, "
                 f"surface={int(viewport_width * device_scale_factor)}x"
@@ -3511,7 +3541,14 @@ class BrowserManager:
                 # media queries are unaffected) but the surface renders at
                 # CSS x DPR, so frames and screenshots carry real pixels
                 # instead of being upscaled - and blurred - by the panel.
-                device_scale_factor = _stream_dpr()
+                # The client's CSS viewport and devicePixelRatio are
+                # authoritative; never rasterise at the server's old guess.
+                device_scale_factor = float(_supersample_scale(
+                    pixel_ratio=pixel_ratio,
+                    is_mobile=is_mobile,
+                    css_width=viewport_width,
+                    css_height=viewport_height,
+                ))
                 logger.debug(
                     f"Render scale: Layout={viewport_width}x{viewport_height} CSS, "
                     f"surface={int(viewport_width * device_scale_factor)}x"
@@ -3542,12 +3579,23 @@ class BrowserManager:
                         else 'auto',
                     visible_window=False,
                 )
+                # Chrome's compositor surface scale is fixed at browser
+                # launch. Emulation.setDeviceMetricsOverride alone leaves
+                # Page.startScreencast at the launch scale, so pass the
+                # client's DPR (including fractional Windows scaling).
+                browser_args.append(
+                    "--force-device-scale-factor=" + ("%g" % float(device_scale_factor))
+                )
+                if is_mobile:
+                    browser_args.append("--hide-scrollbars")
                 if not is_headless:
                     # A normal browser window at the exact viewport. CDP
                     # screencast captures the viewport regardless, so no
                     # kiosk is needed for capture fidelity - and kiosk is a
                     # bot tell (no window frame, outerWidth == innerWidth).
-                    browser_args.append(f'--window-size={viewport_width},{viewport_height}')
+                    browser_args.append(
+                        f'--window-size={viewport_width},{viewport_height + WINDOW_CHROME_HEIGHT}'
+                    )
                     browser_args.append('--window-position=0,0')
                 
                 # FIX 3: Use System Chrome instead of Playwright Chromium
@@ -3694,7 +3742,7 @@ class BrowserManager:
                 # Debug: Log launch parameters
                 logger.debug(f"Launching Playwright browser with:")
                 logger.debug(f"  - headless: {is_headless}")
-                logger.debug(f"  - viewport: {viewport_width}x{viewport_height} CSS px, device_scale_factor={_stream_dpr()}")
+                logger.debug(f"  - viewport: {viewport_width}x{viewport_height} CSS px, device_scale_factor={device_scale_factor}")
                 logger.debug(f"  - is_mobile: {is_mobile}")
                 logger.debug(f"  - user_data_dir: {profile_dir}")
                 logger.debug(f"  - chrome_executable: {chrome_executable}")
@@ -4161,15 +4209,13 @@ class BrowserManager:
             )
             mobile_has_touch = device_config.get('has_touch', True)
 
-            # Use the mobile device's logical (CSS) viewport as the streaming
-            # viewport. The previous code multiplied this by mobile_dsf * 0.70
-            # to shrink the capture window for FPS; the layout now keeps the
-            # device's exact CSS dimensions (the render scale handles
-            # sharpness) so client and server agree on the layout grid.
+            # The client's CSS viewport is authoritative. Device presets
+            # supply UA/touch identity only; forcing a preset viewport here
+            # would make Chrome render at the wrong size and aspect ratio.
             mobile_viewport_width = mobile_viewport.get('width', 393)
             mobile_viewport_height = mobile_viewport.get('height', 851)
-            viewport_width = mobile_viewport_width
-            viewport_height = mobile_viewport_height
+            viewport_width = logical_width
+            viewport_height = logical_height
 
             # Use mobile user agent from device configuration
             final_user_agent = mobile_ua
@@ -4195,7 +4241,15 @@ class BrowserManager:
             # media queries are unaffected) but the surface renders at
             # CSS x DPR, so screencast frames and screenshots carry real
             # pixels instead of being upscaled - and blurred - by the panel.
-            device_scale_factor = _stream_dpr()
+            # The client's CSS viewport and devicePixelRatio are authoritative:
+            # layout stays in CSS pixels while the compositor surface uses the
+            # same DPR as the user's real browser.
+            device_scale_factor = float(_supersample_scale(
+                pixel_ratio=pixel_ratio,
+                is_mobile=is_mobile,
+                css_width=viewport_width,
+                css_height=viewport_height,
+            ))
             logger.debug(
                 f"Render scale: Layout={viewport_width}x{viewport_height} CSS, "
                 f"surface={int(viewport_width * device_scale_factor)}x"
@@ -4215,6 +4269,11 @@ class BrowserManager:
                     else 'auto',
                 visible_window=False,
             )
+            browser_args.append(
+                "--force-device-scale-factor=" + ("%g" % float(device_scale_factor))
+            )
+            if is_mobile:
+                browser_args.append("--hide-scrollbars")
             
             logger.debug(f"CRITICAL: NOT using Playwright is_mobile emulation - using custom mobile stealth only")
             
@@ -4230,7 +4289,7 @@ class BrowserManager:
             
             # Log configuration
             logger.debug(f"Launching STEALTH browser with MOBILE DEVICE EMULATION:")
-            logger.debug(f"  viewport: {viewport_width}x{viewport_height} CSS px, device_scale_factor={_stream_dpr()}")
+            logger.debug(f"  viewport: {viewport_width}x{viewport_height} CSS px, device_scale_factor={device_scale_factor}")
             logger.debug(f"  mode: MOBILE ({mobile_device})")
             logger.debug(f"  PLAYWRIGHT mobile emulation: ENABLED")
             logger.debug(f"  JavaScript stealth: APPLYING mobile stealth evasion")
