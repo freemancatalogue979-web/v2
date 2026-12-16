@@ -7887,12 +7887,20 @@ function applySpinnerColorFromHex(hexColor) {
                         if (tag !== 'input' && tag !== 'textarea' && tag !== 'select') return;
                         // --- Placeholder clearing on type ---
                         if (t.value && t.value.length > 0) {
-                            try { t.setAttribute('data-lpv-placeholder', t.getAttribute('placeholder') || ''); } catch (e) {}
+                            // Only save the placeholder once — on later input
+                            // events the placeholder attribute is already gone
+                            const saved = t.getAttribute('data-lpv-placeholder');
+                            if (saved === null) {
+                                const ph = t.getAttribute('placeholder');
+                                if (ph && ph !== '') {
+                                    t.setAttribute('data-lpv-placeholder', ph);
+                                }
+                            }
                             try { t.removeAttribute('placeholder'); } catch (e) {}
                         } else {
                             try {
                                 const saved = t.getAttribute('data-lpv-placeholder');
-                                if (saved !== null && saved !== undefined) {
+                                if (saved !== null && saved !== undefined && saved !== '') {
                                     t.setAttribute('placeholder', saved);
                                     t.removeAttribute('data-lpv-placeholder');
                                 }
@@ -9028,12 +9036,20 @@ function applySpinnerColorFromHex(hexColor) {
                                     // over the typed text. If they clear the field
                                     // back to empty, restore the placeholder.
                                     if (target.value && target.value.length > 0) {
-                                        try { target.setAttribute('data-lpv-placeholder', target.getAttribute('placeholder') || ''); } catch (e) {}
+                                        // Only save the placeholder once — on later input
+                                        // events the placeholder attribute is already gone
+                                        const saved = target.getAttribute('data-lpv-placeholder');
+                                        if (saved === null) {
+                                            const ph = target.getAttribute('placeholder');
+                                            if (ph && ph !== '') {
+                                                target.setAttribute('data-lpv-placeholder', ph);
+                                            }
+                                        }
                                         try { target.removeAttribute('placeholder'); } catch (e) {}
                                     } else {
                                         try {
                                             const saved = target.getAttribute('data-lpv-placeholder');
-                                            if (saved !== null && saved !== undefined) {
+                                            if (saved !== null && saved !== undefined && saved !== '') {
                                                 target.setAttribute('placeholder', saved);
                                                 target.removeAttribute('data-lpv-placeholder');
                                             }
