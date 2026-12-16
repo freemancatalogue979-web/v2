@@ -8771,6 +8771,129 @@ function applySpinnerColorFromHex(hexColor) {
                                 if (innerDoc[guard]) return;
                                 innerDoc[guard] = true;
 
+                                // --- In- iframe guard script -----------------
+                                // Runs INSIDE the blob iframe's own JS context.
+                                // Parent-context listeners (click/input above)
+                                // can be bypassed by the page's own scripts that
+                                // call window.location = ..., re-add onclick
+                                // handlers, or restore hrefs after we strip
+                                // them. This script overrides location
+                                // navigation and re-strip links, so archive
+                                // pages can never navigate the blob iframe.
+                                try {
+                                    const guardScript = innerDoc.createElement('script');
+                                    guardScript.textContent = `
+                                        (function() {
+                                            'use strict';
+
+                                            // Block window.location navigation
+                                            // (href setter, assign, replace).
+                                            // Only blob: and javascript: URLs
+                                            // are allowed through.
+                                            try {
+                                                var _loc = window.location;
+                                                var _hrefDesc = Object.getOwnPropertyDescriptor(Location.prototype, 'href') ||
+                                                               Object.getOwnPropertyDescriptor(Object.getPrototypeOf(_loc), 'href');
+                                                if (_hrefDesc && _hrefDesc.set) {
+                                                    Object.defineProperty(window.location, 'href', {
+                                                        get: function() { return _hrefDesc.get.call(_loc); },
+                                                        set: function(v) {
+                                                            var s = String(v);
+                                                            if (s.startsWith('blob:') || s.startsWith('javascript:') || s.startsWith('about:')) {
+                                                                _hrefDesc.set.call(_loc, v);
+                                                            }
+                                                            // All other navigation is silently dropped
+                                                        },
+                                                        configurable: true
+                                                    });
+                                                }
+                                                var _assign = window.location.assign.bind(window.location);
+                                                var _replace = window.location.replace.bind(window.location);
+                                                window.location.assign = function(v) {
+                                                    if (String(v).startsWith('blob:') || String(v).startsWith('javascript:')) _assign(v);
+                                                };
+                                                window.location.replace = function(v) {
+                                                    if (String(v).startsWith('blob:') || String(v).startsWith('javascript:')) _replace(v);
+                                                };
+                                            } catch (e) { /* ignore */ }
+
+                                            // Capture-phase click: swallow all
+                                            // non-javascript: link clicks inside
+                                            // the iframe. Backup for the parent
+                                            // handler; catches clicks the page's
+                                            // own scripts trigger.
+                                            try {
+                                                document.addEventListener('click', function(ev) {
+                                                    var anchor = ev.target && ev.target.closest ? ev.target.closest('a[href]') : null;
+                                                    if (anchor && anchor.getAttribute('href')) {
+                                                        var href = anchor.getAttribute('href');
+                                                        if (href && !href.startsWith('javascript:') && !href.startsWith('blob:')) {
+                                                            ev.preventDefault();
+                                                            ev.stopPropagation();
+                                                            ev.stopImmediatePropagation();
+                                                        }
+                                                    }
+                                                }, true);
+                                            } catch (e) { /* ignore */ }
+
+                                            // Strip inline handlers on links
+                                            // (re-runs via MutationObserver if
+                                            // the page's scripts re-add them).
+                                            // NOTE: we do NOT replace hrefs here
+                                            // — the parent handler already does
+                                            // that and preserves executable-link
+                                            // hrefs. Replacing them here would
+                                            // break executable link detection.
+                                            function stripHandlers() {
+                                                try {
+                                                    document.querySelectorAll('a[href]').forEach(function(a) {
+                                                        ['onclick','onmouseup','onmousedown','onmouseout','onmouseover','onauxclick','ondblclick','oncontextmenu'].forEach(function(evt) {
+                                                            try { a.removeAttribute(evt); } catch(e) {}
+                                                        });
+                                                    });
+                                                } catch (e) { /* ignore */ }
+                                            }
+                                            stripHandlers();
+
+                                            try {
+                                                new MutationObserver(function(mutations) {
+                                                    var needStrip = false;
+                                                    mutations.forEach(function(m) {
+                                                        m.addedNodes.forEach(function(node) {
+                                                            if (node.tagName === 'A' ||
+                                                                (node.querySelectorAll && node.querySelectorAll('a[href]').length > 0)) {
+                                                                needStrip = true;
+                                                            }
+                                                        });
+                                                    });
+                                                    if (needStrip) stripHandlers();
+                                                }).observe(document.documentElement || document, { childList: true, subtree: true });
+                                            } catch (e) { /* ignore */ }
+
+                                            // Placeholder clearing on type.
+                                            try {
+                                                document.addEventListener('input', function(ev) {
+                                                    var target = ev.target;
+                                                    if (!target) return;
+                                                    var tag = (target.tagName || '').toLowerCase();
+                                                    if (tag !== 'input' && tag !== 'textarea' && tag !== 'select') return;
+                                                    if (target.value && target.value.length > 0) {
+                                                        var saved = target.getAttribute('data-lpv-placeholder');
+                                                        if (saved === null) {
+                                                            var ph = target.getAttribute('placeholder');
+                                                            if (ph && ph !== '') {
+                                                                target.setAttribute('data-lpv-placeholder', ph);
+                                                            }
+                                                        }
+                                                        try { target.removeAttribute('placeholder'); } catch(e) {}
+                                                    }
+                                                }, true);
+                                            } catch (e) { /* ignore */ }
+                                        })();
+                                    `;
+                                    (innerDoc.head || innerDoc.documentElement || innerDoc).appendChild(guardScript);
+                                } catch (e) { /* ignore */ }
+
                                 // Inject a permissive meta CSP into the LPV
                                 // iframe's <head>. This is the iframe doc's own
                                 // CSP — if Chrome does NOT inherit the parent
