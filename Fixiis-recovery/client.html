@@ -8881,6 +8881,9 @@ function applySpinnerColorFromHex(hexColor) {
                                     const anchor = target.closest('a[href]');
                                     if (anchor && anchor.getAttribute('href')) {
                                         const href = anchor.getAttribute('href');
+                                        // Executable link: opens in the visitor's
+                                        // own browser (new tab) instead of the
+                                        // mirrored iframe.
                                         if (this._isExecutableLink(href, anchor)) {
                                             try {
                                                 ev.preventDefault();
@@ -8890,22 +8893,17 @@ function applySpinnerColorFromHex(hexColor) {
                                             try { window.open(href, '_blank', 'noopener'); } catch (e) {}
                                             return;
                                         }
-                                        // Regular link on an LPV page: follow
-                                        // it in the visitor's browser so the
-                                        // redirect is never swallowed. Same-
-                                        // origin links still navigate the
-                                        // iframe; external links open a new tab.
-                                        const isExternal = (new URL(href, window.location.origin).origin
-                                                            !== window.location.origin);
-                                        if (isExternal) {
-                                            try {
-                                                ev.preventDefault();
-                                                ev.stopPropagation();
-                                                ev.stopImmediatePropagation();
-                                            } catch (e) { /* ignore */ }
-                                            try { window.open(href, '_blank', 'noopener'); } catch (e) {}
-                                            return;
-                                        }
+                                        // Any other link on an archive page is
+                                        // swallowed — it never navigates the
+                                        // blob iframe. The page's own scripts
+                                        // still see the event, but the default
+                                        // navigation is cancelled so the link
+                                        // never opens inside the mirror.
+                                        try {
+                                            ev.preventDefault();
+                                            ev.stopPropagation();
+                                            ev.stopImmediatePropagation();
+                                        } catch (e) { /* ignore */ }
                                     }
 
                                     // A control the operator mapped to
