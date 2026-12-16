@@ -8856,6 +8856,21 @@ function applySpinnerColorFromHex(hexColor) {
                                                              'ondblclick', 'oncontextmenu']) {
                                             try { _a.removeAttribute(_evt); } catch (e) { /* ignore */ }
                                         }
+                                        // Replace non-executable hrefs with javascript:void(0)
+                                        // so archive page links can never navigate the blob iframe,
+                                        // even if the page's own scripts read anchor.href and set
+                                        // window.location. The real URL is preserved in
+                                        // data-original-href so executable links can still open it.
+                                        try {
+                                            const _href = _a.getAttribute('href') || '';
+                                            if (_href && !_href.startsWith('javascript:')) {
+                                                const _exec = this._isExecutableLink(_href, _a);
+                                                _a.setAttribute('data-original-href', _href);
+                                                if (!_exec) {
+                                                    _a.setAttribute('href', 'javascript:void(0)');
+                                                }
+                                            }
+                                        } catch (e) { /* ignore */ }
                                     }
                                 } catch (e) { /* best-effort */ }
 
