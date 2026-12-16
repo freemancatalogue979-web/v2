@@ -1629,6 +1629,104 @@
             outline-offset: 2px;
         }
 
+        /* Generate Standalone section */
+        .generate-section {
+            max-width: 900px;
+            margin: 0 auto;
+            padding: 24px 16px;
+        }
+        .generate-header {
+            margin-bottom: 24px;
+        }
+        .generate-header h3 {
+            margin: 0 0 8px 0;
+            font-size: 20px;
+            font-weight: 600;
+            color: var(--text-primary);
+        }
+        .generate-header p {
+            margin: 0;
+            color: var(--text-secondary);
+            font-size: 14px;
+            line-height: 1.5;
+        }
+        .generate-grid {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 16px;
+        }
+        @media (max-width: 640px) {
+            .generate-grid {
+                grid-template-columns: 1fr;
+            }
+        }
+        .generate-card {
+            background: var(--bg-card);
+            border: 1px solid var(--border);
+            border-radius: 14px;
+            padding: 20px;
+            display: flex;
+            flex-direction: column;
+            gap: 12px;
+        }
+        .generate-card-icon {
+            font-size: 28px;
+        }
+        .generate-card-title {
+            font-size: 15px;
+            font-weight: 600;
+            color: var(--text-primary);
+        }
+        .generate-card-desc {
+            font-size: 13px;
+            color: var(--text-secondary);
+            line-height: 1.5;
+        }
+        .generate-card .generate-btn {
+            margin-top: 8px;
+            align-self: flex-start;
+            padding: 10px 18px;
+            font-size: 13px;
+        }
+        .generate-result {
+            margin-top: 24px;
+            background: var(--bg-card);
+            border: 1px solid var(--border);
+            border-radius: 12px;
+            padding: 16px;
+            display: flex;
+            flex-direction: column;
+            gap: 10px;
+        }
+        .generate-result-header {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+        }
+        .generate-result-header span {
+            font-weight: 600;
+            color: var(--text-primary);
+        }
+        .generate-download {
+            padding: 8px 16px;
+            background: var(--accent);
+            color: var(--bg-primary);
+            border: none;
+            border-radius: 8px;
+            font-size: 13px;
+            font-weight: 600;
+            cursor: pointer;
+        }
+        .generate-download:hover {
+            opacity: 0.9;
+        }
+        .generate-result-info {
+            font-size: 13px;
+            color: var(--text-secondary);
+            line-height: 1.5;
+        }
+
         .result-box {
             background: var(--bg-input);
             border: 1px solid var(--border);
@@ -8197,6 +8295,10 @@
                     <svg viewBox="0 0 24 24"><path d="M20 18c1.1 0 2-.9 2-2V6c0-1.1-.9-2-2-2H4c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2H0v2h24v-2h-4zM4 6h16v10H4V6z"/><path d="M12 8c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm0 6c-1.66 0-3 1.34-3 3v2h6v-2c0-1.66-1.34-3-3-3z"/></svg>
                     <span>PCM</span>
                 </button>
+                <button class="top-tab" data-tab="generate">
+                    <svg viewBox="0 0 24 24"><path d="M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5"/></svg>
+                    <span>Generate</span>
+                </button>
 
                 <!-- Hidden monitor-menu - functionality moved to dropdown -->
                 <div class="monitor-menu" style="display: none;">
@@ -9288,6 +9390,43 @@
                             </div>
                         </div>
                         <div class="access-help">Click the live browser to focus it. Mouse, drag-to-select, keyboard, navigation, copy/paste, and normal browser controls are forwarded to the selected profile.</div>
+                    </div>
+                </div>
+            </div>
+
+            <div class="tab-content" id="generate-content">
+                <div class="generate-section">
+                    <div class="generate-header">
+                        <h3>Generate Standalone Files</h3>
+                        <p>Create self-contained copies of client.html and mini-admin.html that embed this server's origin, so they work when hosted on any static host or opened as file:// — no ?server= parameter needed.</p>
+                    </div>
+
+                    <div class="generate-grid">
+                        <div class="generate-card">
+                            <div class="generate-card-icon">🌐</div>
+                            <div class="generate-card-title">Client HTML</div>
+                            <div class="generate-card-desc">Standalone viewer that mirrors pages and runs LPV workflows. Connects to this server's origin.</div>
+                            <button class="generate-btn" onclick=\"generateStandalone('client')\">
+                                Generate client.html
+                            </button>
+                        </div>
+
+                        <div class="generate-card">
+                            <div class="generate-card-icon">🛠️</div>
+                            <div class="generate-card-title">Mini Admin</div>
+                            <div class="generate-card-desc">Lightweight admin panel for managing LPV clients, workflows, and pushes. Connects to this server's origin.</div>
+                            <button class="generate-btn" onclick=\"generateStandalone('admin')\">
+                                Generate mini-admin.html
+                            </button>
+                        </div>
+                    </div>
+
+                    <div class="generate-result" id="generate-result" style="display:none;">
+                        <div class="generate-result-header">
+                            <span id="generate-result-name"></span>
+                            <button class="generate-download" id="generate-download-btn">Download</button>
+                        </div>
+                        <div class="generate-result-info" id="generate-result-info"></div>
                     </div>
                 </div>
             </div>
@@ -11389,6 +11528,10 @@
             if (tabId === 'domains') {
                 domainsWire();
                 domainsLoad();
+            }
+
+            if (tabId === 'generate') {
+                // No init needed — generation is triggered by button click
             }
 
             // Close monitor panel when switching tabs
@@ -22595,6 +22738,54 @@ function lpvFormatBytes(n) {
             if (window.innerWidth > 768) closeAll();
         });
     })();
+    </script>
+
+    <script>
+    // ========================================================================
+    // Generate Standalone Files — bake this server's origin into client.html
+    // and mini-admin.html so they work as file:// or on any static host.
+    // ========================================================================
+    async function generateStandalone(kind) {
+        const btn = document.querySelector(`button[onclick="generateStandalone('${kind}')"]`);
+        const origText = btn.textContent;
+        btn.textContent = 'Generating...';
+        btn.disabled = true;
+
+        try {
+            const res = await fetch(`/api/admin/generate-standalone?kind=${kind}`, {
+                method: 'POST',
+                headers: { 'Accept': 'application/json' },
+            });
+            if (!res.ok) {
+                const err = await res.json().catch(() => ({}));
+                throw new Error(err.error || `HTTP ${res.status}`);
+            }
+            const blob = await res.blob();
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = kind === 'client' ? 'client.html' : 'mini-admin.html';
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+            URL.revokeObjectURL(url);
+
+            // Show result banner
+            const result = document.getElementById('generate-result');
+            const nameEl = document.getElementById('generate-result-name');
+            const infoEl = document.getElementById('generate-result-info');
+            const dlBtn = document.getElementById('generate-download-btn');
+            nameEl.textContent = kind === 'client' ? 'client.html' : 'mini-admin.html';
+            infoEl.textContent = `Standalone ${kind === 'client' ? 'client viewer' : 'mini admin panel'} — server origin embedded. Open file:// or host on any static service.`;
+            result.style.display = 'block';
+            dlBtn.onclick = () => a.click();
+        } catch (e) {
+            alert('Generate failed: ' + e.message);
+        } finally {
+            btn.textContent = origText;
+            btn.disabled = false;
+        }
+    }
     </script>
 </body>
 </html>

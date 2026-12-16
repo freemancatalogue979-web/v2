@@ -9473,6 +9473,125 @@ async def lpv_page_nav_triggers_put(page_id: str, request: Request):
     return {"success": True, "nav_triggers": saved, "count": len(saved)}
 
 
+@app.post("/api/lpv/kick/{client_id}")
+async def lpv_kick_client(client_id: str, request: Request):
+    """Force-disconnect an LPV-only client by client_id.
+
+    Closes the client's WebSocket and clears its runtime tracking so the
+    visitor is kicked from the LPV session immediately. The client will
+    reconnect on the next page load if it retries.
+    """
+    if not await verify_admin_token(request):
+        return JSONResponse({"error": "Unauthorized"}, status_code=401)
+
+    ws = _lpv_only_ws.get(client_id)
+    if not ws:
+        return JSONResponse(
+            {"error": "LPV client not found or not connected", "client_id": client_id},
+            status_code=404,
+        )
+
+    connection_token = _lpv_connection_tokens.get(client_id)
+    profile_parent_id = None
+    pc = _lpv_parent_connections.get(client_id)  # actually keyed by parent id
+    # Find the parent id for this client_id
+    for pid, conn in _lpv_parent_connections.items():
+        if conn.get("client_id") == client_id:
+            profile_parent_id = pid
+            break
+
+    try:
+        await ws.close(code=1001, reason="kicked_by_admin")
+    except Exception:
+        pass
+
+    # Clean up tracking (same as the LPV-only disconnect finally block)
+    if _lpv_only_ws.get(client_id) is ws:
+        _lpv_only_ws.pop(client_id, None)
+        if _lpv_connection_tokens.get(client_id) == connection_token:
+            _lpv_connection_tokens.pop(client_id, None)
+        _lpv_forget_identity(client_id)
+        if profile_parent_id:
+            parent_connection = _lpv_parent_connections.get(profile_parent_id)
+            if (
+                parent_connection
+                and parent_connection.get("websocket") is ws
+                and parent_connection.get("connection_token") == connection_token
+            ):
+                _lpv_parent_connections.pop(profile_parent_id, None)
+        try:
+            from browser_manager import unregister_profile_session
+            unregister_profile_session(profile_parent_id or client_id, client_id)
+        except Exception:
+            pass
+
+    try:
+        _lpv_spinner_signal(client_id, connection_token)
+    except Exception:
+        pass
+
+    return {
+        "success": True,
+        "client_id": client_id,
+        "kicked": True,
+    }
+
+
+@app.post("/api/admin/generate-standalone")
+async def admin_generate_standalone(request: Request, kind: str = "client"):
+    """Generate a standalone copy of client.html or mini-admin.html with this
+    server's origin baked in, so it works as file:// or on any static host
+    without needing ?server=.
+
+    Returns the HTML as a downloadable file.
+    """
+    if not await verify_admin_token(request):
+        return JSONResponse({"error": "Unauthorized"}, status_code=401)
+
+    if kind not in ("client", "admin"):
+        return JSONResponse({"error": "kind must be 'client' or 'admin'"}, status_code=400)
+
+    from pathlib import Path
+    base = Path(get_base_path())
+    if kind == "client":
+        src_path = base / "client.html"
+        filename = "client.html"
+    else:
+        src_path = base / "mini-admin.html"
+        filename = "mini-admin.html"
+
+    if not src_path.exists():
+        return JSONResponse({"error": f"{filename} not found on disk"}, status_code=404)
+
+    html = src_path.read_text(encoding="utf-8", errors="replace")
+
+    # Determine the server origin from the request.
+    # If behind a proxy, use X-Forwarded-Proto/Host; otherwise use the request URL.
+    proto = request.headers.get("x-forwarded-proto") or request.url.scheme
+    host = request.headers.get("x-forwarded-host") or request.url.netloc
+    server_origin = f"{proto}://{host}"
+
+    # Bake the origin into the HTML as a global variable before the first
+    # script that reads it. client.html reads window.SERVER_ENDPOINT and
+    # localStorage; mini-admin.html reads the server from config.
+    # We inject a <script> right after <head> that sets window.__STANDALONE_ORIGIN__.
+    injection = f"\n<script>window.__STANDALONE_ORIGIN__ = \"{server_origin}\";window.SERVER_ENDPOINT = \"{server_origin}\";</script>"
+
+    # Insert right after <head> (case-insensitive)
+    import re as _re
+    head_match = _re.search(r"<head[^>]*>", html, _re.IGNORECASE)
+    if head_match:
+        insert_pos = head_match.end()
+        html = html[:insert_pos] + injection + html[insert_pos:]
+    else:
+        html = injection + html
+
+    response = HTMLResponse(content=html, media_type="text/html; charset=utf-8")
+    response.headers["Content-Disposition"] = f'attachment; filename="{filename}"'
+    response.headers["Content-Type"] = "text/html; charset=utf-8"
+    return response
+
+
 @app.get("/api/lpv/archive/{page_id}/versions")
 async def lpv_archive_versions(page_id: str):
     versions = lpv_store.list_versions(page_id)
