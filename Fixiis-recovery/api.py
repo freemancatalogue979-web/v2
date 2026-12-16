@@ -9521,6 +9521,35 @@ async def lpv_kick_client(client_id: str, request: Request):
     except Exception:
         logger.debug("[LPV] kick: could not mark admin client offline %s", client_id, exc_info=True)
 
+    # Remove the entry from server_sessions entirely so it cannot
+    # reappear in the admin client list (e.g. on a full re-sync).
+    # Only safe for LPV-only clients (no browser session) — if they
+    # have a browser session it stays tracked by session_manager.
+    browser_active = False
+    if session_manager:
+        try:
+            browser_active = bool(await session_manager.get_session(client_id))
+        except Exception:
+            browser_active = False
+    if not browser_active:
+        try:
+            await load_server_sessions()
+            async with server_sessions_lock:
+                server_sessions.pop(client_id, None)
+                success = await _save_server_sessions_locked()
+            if success:
+                await broadcast_session_update(
+                    client_id,
+                    {
+                        "client_id": client_id,
+                        "is_lpv": True,
+                        "lpv_online": False,
+                        "is_online": False,
+                        "status": "offline",
+                    },
+                )
+        except Exception:
+            logger.debug("[LPV] kick: could not remove server session %s", client_id, exc_info=True)
     # Clean up tracking (same as the LPV-only disconnect finally block)
     if _lpv_only_ws.get(client_id) is ws:
         _lpv_only_ws.pop(client_id, None)
