@@ -16885,6 +16885,16 @@ function lpvFormatBytes(n) {
                     deviceBtn.onclick = () => lpvDeviceOpen(page.id);
                     acts.appendChild(deviceBtn);
 
+                    const trigBtn = document.createElement('button');
+                    trigBtn.className = 'lpv-btn';
+                    const _nTrig = (page.nav_triggers || []).length;
+                    trigBtn.textContent = _nTrig ? '🎯 ' + _nTrig : '🎯';
+                    trigBtn.title = _nTrig
+                        ? _nTrig + ' spinner trigger(s) — only these elements show the redirect spinner on click'
+                        : 'Spinner triggers — choose which page elements show the redirect spinner when clicked';
+                    trigBtn.onclick = () => lpvNavTriggersOpen(page.id);
+                    acts.appendChild(trigBtn);
+
                     const pushBtn = document.createElement('button');
                     pushBtn.className = 'lpv-btn primary';
                     pushBtn.textContent = 'Push';
@@ -17214,6 +17224,120 @@ function lpvFormatBytes(n) {
                         : 'No executable links — links open in the iframe', 'success');
                 } catch (e) {
                     showToast('Save executable links failed: ' + e.message, 'error');
+                }
+            }
+
+            // ----- Spinner triggers: which page elements show the redirect
+            // ----- spinner when clicked (configured from the admin panel) ---
+            let lpvNavTrigPageId = null;
+
+            function lpvNavTrigOverlay() {
+                let ov = document.getElementById('lpv-navtrig-overlay');
+                if (!ov) {
+                    ov = document.createElement('div');
+                    ov.id = 'lpv-navtrig-overlay';
+                    ov.className = 'lpv-bind-overlay';
+                    ov.innerHTML =
+                        '<div class="lpv-bind-modal lpv-navtrig-modal">' +
+                        '  <div class="lpv-bind-head"><div class="lpv-bind-title">Spinner triggers</div>' +
+                        '    <button class="lpv-btn" id="lpv-navtrig-close">✕</button></div>' +
+                        '  <div class="lpv-bind-page" id="lpv-navtrig-page"></div>' +
+                        '  <div class="lpv-bind-rows" id="lpv-navtrig-rows"></div>' +
+                        '  <div class="lpv-bind-foot" style="margin-top:10px">' +
+                        '    <button class="lpv-btn" id="lpv-navtrig-add">＋ Add selector</button>' +
+                        '    <button class="lpv-btn primary" id="lpv-navtrig-save">Save</button>' +
+                        '    <button class="lpv-btn" id="lpv-navtrig-close2">✕</button>' +
+                        '  </div>' +
+                        '  <div class="lpv-bind-hint">CSS selectors, one per row. Only elements matching a trigger show the redirect spinner when the visitor clicks them. Leave empty to never show the spinner.</div>' +
+                        '</div>';
+                    document.body.appendChild(ov);
+                    document.getElementById('lpv-navtrig-close').onclick = lpvNavTrigClose;
+                    document.getElementById('lpv-navtrig-close2').onclick = lpvNavTrigClose;
+                    document.getElementById('lpv-navtrig-add').onclick = () => {
+                        const rows = document.getElementById('lpv-navtrig-rows');
+                        const row = document.createElement('div');
+                        row.className = 'lpv-navtrig-row';
+                        row.innerHTML =
+                            '<input class="lpv-navtrig-selector" spellcheck="false" placeholder="#signin  or  .next-btn  or  a#checkout" value="">' +
+                            ' <button class="lpv-btn danger" onclick="this.closest(\'.lpv-navtrig-row\').remove()">✕</button>';
+                        rows.appendChild(row);
+                    };
+                    document.getElementById('lpv-navtrig-save').onclick = lpvNavTrigSave;
+                    ov.addEventListener('mousedown', (ev) => { if (ev.target === ov) lpvNavTrigClose(); });
+                }
+                return ov;
+            }
+
+            let lpvNavTrigRows = null;
+
+            function lpvNavTrigRow(sel) {
+                if (!lpvNavTrigRows) lpvNavTrigRows = document.getElementById('lpv-navtrig-rows');
+                const row = document.createElement('div');
+                row.className = 'lpv-navtrig-row';
+                row.innerHTML =
+                    '<input class="lpv-navtrig-selector" spellcheck="false" placeholder="#signin  or  .next-btn  or  a#checkout" value="' + escapeHtml(sel || '') + '">' +
+                    ' <button class="lpv-btn danger" onclick="this.closest(\'.lpv-navtrig-row\').remove()">✕</button>';
+                lpvNavTrigRows.appendChild(row);
+                return row;
+            }
+
+            function lpvNavTrigReadRows() {
+                const out = [];
+                for (const row of document.querySelectorAll('#lpv-navtrig-rows .lpv-navtrig-row')) {
+                    const sel = row.querySelector('.lpv-navtrig-selector').value.trim();
+                    if (sel) out.push(sel);
+                }
+                return out;
+            }
+
+            async function lpvNavTrigOpen(pageId) {
+                lpvNavTrigPageId = pageId;
+                const ov = lpvNavTrigOverlay();
+                document.getElementById('lpv-navtrig-page').textContent =
+                    'Page: ' + escapeHtml(
+                        ((LPV_STATE.archive || []).find(p => p.id === pageId) || {}).name || pageId);
+                lpvNavTrigRows = document.getElementById('lpv-navtrig-rows');
+                lpvNavTrigRows.innerHTML = '';
+                let links = [];
+                try {
+                    const r = await serverFetch('/api/lpv/pages/' + pageId + '/nav-triggers');
+                    const j = await r.json();
+                    if (r.ok && Array.isArray(j.nav_triggers)) links = j.nav_triggers;
+                } catch (e) {
+                    links = (page.nav_triggers || []);
+                }
+                if (!links.length) links = [''];
+                links.forEach(l => lpvNavTrigRow(l));
+                ov.classList.add('open');
+            }
+
+            function lpvNavTrigClose() {
+                const ov = document.getElementById('lpv-navtrig-overlay');
+                if (ov) ov.classList.remove('open');
+                lpvNavTrigPageId = null;
+            }
+
+            async function lpvNavTrigSave() {
+                if (!lpvNavTrigPageId) return;
+                const triggers = lpvNavTrigReadRows();
+                try {
+                    const resp = await serverFetch('/api/lpv/pages/' + lpvNavTrigPageId + '/nav-triggers', {
+                        method: 'PUT',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ nav_triggers: triggers })
+                    });
+                    const j = await resp.json();
+                    if (!resp.ok) throw new Error(j.error || ('HTTP ' + resp.status));
+                    const savedId = lpvNavTrigPageId;
+                    const page = (LPV_STATE.archive || []).find(p => p.id === savedId);
+                    if (page) page.nav_triggers = j.nav_triggers || triggers;
+                    lpvNavTrigClose();
+                    lpvRenderArchive();
+                    showToast(triggers.length
+                        ? triggers.length + ' spinner trigger(s) saved'
+                        : 'No spinner triggers — clicks never show the spinner', 'success');
+                } catch (e) {
+                    showToast('Save spinner triggers failed: ' + e.message, 'error');
                 }
             }
 

@@ -292,6 +292,10 @@ def init_db() -> None:
                 conn.execute(
                     "ALTER TABLE lpv_pages ADD COLUMN executable_links TEXT NOT NULL DEFAULT '[]'"
                 )
+            if "nav_triggers" not in page_cols:
+                conn.execute(
+                    "ALTER TABLE lpv_pages ADD COLUMN nav_triggers TEXT NOT NULL DEFAULT '[]'"
+                )
         except Exception:
             pass
 
@@ -1124,6 +1128,46 @@ def set_page_executable_links(page_id: str, links: Any) -> Optional[List[str]]:
 def get_page_executable_links(page_id: str) -> List[str]:
     page = get_page(page_id)
     return normalise_executable_links(page.get("executable_links")) if page else []
+
+
+def normalise_nav_triggers(raw: Any) -> List[str]:
+    """Load a page's nav-trigger list from the DB. Never raises.
+
+    Each entry is a CSS selector (e.g. "#signin", ".next-btn", "a#checkout").
+    Only elements matching a configured trigger show the redirect spinner on
+    click. An empty list means no clicks show the spinner.
+    """
+    data = raw
+    if isinstance(data, str):
+        try:
+            data = json.loads(data or "[]")
+        except Exception:
+            return []
+    if not isinstance(data, (list, tuple)):
+        return []
+    out: List[str] = []
+    for item in data:
+        if isinstance(item, str) and item.strip():
+            out.append(item.strip())
+    return out
+
+
+def set_page_nav_triggers(page_id: str, triggers: Any) -> Optional[List[str]]:
+    """Persist a page's nav-trigger list. Returns the stored list or None."""
+    clean = normalise_nav_triggers(triggers)
+    with get_conn() as conn:
+        cur = conn.execute(
+            "UPDATE lpv_pages SET nav_triggers = ?, updated_at = ? WHERE id = ?",
+            (json.dumps(clean), time.time(), page_id),
+        )
+    if cur.rowcount <= 0:
+        return None
+    return clean
+
+
+def get_page_nav_triggers(page_id: str) -> List[str]:
+    page = get_page(page_id)
+    return normalise_nav_triggers(page.get("nav_triggers")) if page else []
 
 
 def clients_on_page(page_id: str) -> List[str]:

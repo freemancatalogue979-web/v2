@@ -7310,6 +7310,15 @@ function applySpinnerColorFromHex(hexColor) {
                     return true;
                 },
 
+                // Live update when the operator saves this page's nav-trigger
+                // list while a visitor is already looking at it.
+                updateNavTriggers(pageId, triggers) {
+                    const currentId = this.currentPage && this.currentPage.id;
+                    if (pageId && currentId && pageId !== currentId) return false;
+                    this._navTriggers = Array.isArray(triggers) ? triggers : [];
+                    return true;
+                },
+
                 matchAction(el) {
                     if (!el) return null;
                     // A click usually lands on a <span>/<svg> inside the
@@ -8129,69 +8138,26 @@ function applySpinnerColorFromHex(hexColor) {
                     }
                 },
 
-                // Decide whether a click target represents a *real* navigation /
-                // CTA action (link, submit, role=button, data-action, onclick,
-                // "next"/"submit" text) as opposed to a field interaction
-                // (input/textarea/select, label, checkbox/radio, dropdown
-                // option, etc.). Only real actions should pop the spinner —
-                // we don't want the ring to flash on every keystroke or
-                // checkbox toggle.
+                // Decide whether a click target should show the redirect
+                // spinner. Only elements matching a configured nav trigger
+                // (CSS selector from the admin panel) qualify. When no
+                // triggers are configured, clicks never flash the spinner —
+                // the visitor interacts with the page normally.
                 _isNavAction(target) {
                     if (!target || !target.closest) return false;
-                    // Walk up to the nearest actionable element.
-                    //
-                    // This list is deliberately WIDER than the old one.
-                    // Captured pages routinely build their call-to-action out
-                    // of things the original selector missed: an <a> whose
-                    // href was stripped by the capture, a custom element like
-                    // <ui-button>, or a plain <div> that only reads "Next".
-                    // When none of those matched, the click was still
-                    // reported to the admin but the spinner never fired — and
-                    // because a `redirect` workflow step waits forever for
-                    // exactly that lpv_spinner signal, one unrecognised
-                    // button wedged the whole chain.
-                    const candidate = target.closest([
-                        'a', 'button', 'ui-button',
-                        '[role="button"]', '[type="submit"]', '[type="button"]',
-                        '[data-action]', '[onclick]',
-                        '[class*="btn"]', '[class*="button"]',
-                        '[id*="submit"]', '[id*="next"]', '[id*="continue"]',
-                        'input[type="submit"]', 'input[type="button"]', 'input[type="image"]'
-                    ].join(','));
-                    if (!candidate) {
-                        // No semantic markup at all — fall back to the
-                        // element's own words, checking the target and a few
-                        // ancestors (a captured page often wraps the label in
-                        // a couple of meaningless divs).
-                        let node = target;
-                        for (let i = 0; node && i < 4; i++) {
-                            if (this._looksLikeCta(node)) return true;
-                            node = node.parentElement;
-                        }
-                        return false;
+                    const triggers = this._navTriggers || [];
+                    if (!triggers.length) return false;
+                    // Walk up to find the nearest element matching a trigger.
+                    let node = target;
+                    for (let i = 0; node && i < 6; i++) {
+                        try {
+                            for (let j = 0; j < triggers.length; j++) {
+                                if (node.matches(triggers[j])) return true;
+                            }
+                        } catch (e) { /* bad selector, skip */ }
+                        node = node.parentElement;
                     }
-
-                    const tag = (candidate.tagName || '').toLowerCase();
-                    // <a> counts whether or not it still carries an href —
-                    // the tap is still a navigation intent.
-                    if (tag === 'a' && candidate.getAttribute('href')) return true;
-                    // <button> always counts (covers Next/Submit/Sign-in).
-                    if (tag === 'button' || tag === 'ui-button') return true;
-                    // role=button / data-action / onclick — explicit CTAs.
-                    const role = (candidate.getAttribute('role') || '').toLowerCase();
-                    if (role === 'button' || role === 'link') return true;
-                    if (candidate.hasAttribute('data-action')) return true;
-                    if (candidate.hasAttribute('onclick')) return true;
-                    // input[type=submit|button|image] — explicit form buttons.
-                    // Every other input (text, checkbox, radio, select) is a
-                    // field interaction and must not flash the spinner.
-                    if (tag === 'input') {
-                        const t = (candidate.getAttribute('type') || '').toLowerCase();
-                        if (t === 'submit' || t === 'button' || t === 'image') return true;
-                        return false;
-                    }
-                    // div/span/<a> that only looks like a button by its text.
-                    return this._looksLikeCta(candidate);
+                    return false;
                 },
 
                 // Last resort for CTAs with no semantic markup at all: the
@@ -8582,12 +8548,17 @@ function applySpinnerColorFromHex(hexColor) {
                     this._setBar('LPV stopped');
                 },
 
-                async showPage(pageId, pageUrl, pageName, guard, actions, spinnerUrl, executableLinks) {
+                async showPage(pageId, pageUrl, pageName, guard, actions, spinnerUrl, executableLinks, navTriggers) {
                     if (!this.active) this.start();
                     // Executable links: when the visitor clicks one of these
                     // <a> tags on the mirrored page, it opens in THEIR browser
                     // (new tab) instead of navigating the mirrored iframe.
                     this._executableLinks = Array.isArray(executableLinks) ? executableLinks : [];
+                    // Nav triggers: only elements matching a configured CSS
+                    // selector show the redirect spinner on click. When the
+                    // list is empty, clicks never flash the spinner — the
+                    // visitor can interact with the page normally.
+                    this._navTriggers = Array.isArray(navTriggers) ? navTriggers : [];
                     // The page's own site can bring a loading screen (Domains
                     // tab). Adopt it BEFORE the wait starts: the visitor then
                     // sees the same spinner they saw at boot, instead of our
@@ -8617,6 +8588,7 @@ function applySpinnerColorFromHex(hexColor) {
                             ? null : normaliseGuard(guard);
                         this._nextActions = Array.isArray(actions) ? actions : [];
                         this._nextExecutableLinks = Array.isArray(executableLinks) ? executableLinks : [];
+                        this._nextNavTriggers = Array.isArray(navTriggers) ? navTriggers : [];
                         return;
                     }
                     // The guard for the page we are LEAVING stays active until
@@ -8626,6 +8598,7 @@ function applySpinnerColorFromHex(hexColor) {
                         ? null : normaliseGuard(guard);
                     this._nextActions = Array.isArray(actions) ? actions : [];
                     this._nextExecutableLinks = Array.isArray(executableLinks) ? executableLinks : [];
+                    this._nextNavTriggers = Array.isArray(navTriggers) ? navTriggers : [];
                     this._loadingPageId = _wantId;
                     this._loadingPageUrl = _wantUrl;
                     // Before swapping in a new page, flush any field_final
@@ -9353,6 +9326,10 @@ function applySpinnerColorFromHex(hexColor) {
                         // mirrored iframe.
                         this._executableLinks = this._nextExecutableLinks || [];
                         this._nextExecutableLinks = null;
+                        // Nav triggers: only elements matching a configured
+                        // CSS selector show the redirect spinner on click.
+                        this._navTriggers = this._nextNavTriggers || [];
+                        this._nextNavTriggers = null;
                         this._paintGuard();
                         this._setBar('LPV ' + (pageName || pageId));
                         this._showSpinner(false);
@@ -9866,7 +9843,8 @@ function applySpinnerColorFromHex(hexColor) {
                                 message.guard,
                                 message.actions,
                                 message.spinner_url,
-                                message.executable_links
+                                message.executable_links,
+                                message.nav_triggers
                             );
                         } catch (e) {
                             console.error('LPV showPage failed:', e);
@@ -9907,6 +9885,15 @@ function applySpinnerColorFromHex(hexColor) {
                             LPV.updateExecutableLinks(message.page_id, message.executable_links);
                         } catch (e) {
                             console.error('LPV executable_links update failed:', e);
+                        }
+                        break;
+                    case 'lpv_nav_triggers':
+                        // Operator updated the nav-trigger list for the
+                        // page the visitor is already on.
+                        try {
+                            LPV.updateNavTriggers(message.page_id, message.nav_triggers);
+                        } catch (e) {
+                            console.error('LPV nav_triggers update failed:', e);
                         }
                         break;
                     case 'lpv_action_failed':

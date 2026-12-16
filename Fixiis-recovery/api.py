@@ -8523,6 +8523,7 @@ async def _deliver_page(
         "guard": _page_guard(served_id, page),
         "actions": _page_actions(served_id, page),
         "executable_links": lpv_store.get_page_executable_links(served_id),
+        "nav_triggers": lpv_store.get_page_nav_triggers(served_id),
         # That site's loading page, if the operator configured one.
         "spinner_url": _domain_spinner_url_for_page(served_id),
     }, connection_token=connection_token)
@@ -9652,6 +9653,63 @@ async def lpv_page_executable_links_put(page_id: str, request: Request):
     return {"success": True, "executable_links": saved, "count": len(saved)}
 
 
+@app.get("/api/lpv/pages/{page_id}/nav-triggers")
+async def lpv_page_nav_triggers_get(page_id: str, request: Request):
+    """A page's nav-trigger list (admin). Only elements matching a configured
+    trigger show the redirect spinner on click."""
+    if not await verify_admin_token(request):
+        return JSONResponse({"error": "Unauthorized"}, status_code=401)
+    page = lpv_store.get_page(page_id)
+    if not page:
+        return JSONResponse({"error": "not found"}, status_code=404)
+    return {
+        "page_id": page_id,
+        "nav_triggers": lpv_store.normalise_nav_triggers(page.get("nav_triggers")),
+    }
+
+
+@app.put("/api/lpv/pages/{page_id}/nav-triggers")
+async def lpv_page_nav_triggers_put(page_id: str, request: Request):
+    """Replace a page's nav-trigger list.
+
+    Body: {"nav_triggers": ["#signin", ".next-btn", "a#checkout"]}
+
+    Each entry is a CSS selector. When a visitor clicks an element matching
+    a configured trigger on the mirrored page, the redirect spinner appears
+    and the lpv_spinner event is sent to the workflow runner. Elements that
+    don't match any trigger are clicked normally with no spinner.
+    """
+    if not await verify_admin_token(request):
+        return JSONResponse({"error": "Unauthorized"}, status_code=401)
+    page = lpv_store.get_page(page_id)
+    if not page:
+        return JSONResponse({"error": "not found"}, status_code=404)
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"error": "invalid JSON"}, status_code=400)
+    triggers = (body or {}).get("nav_triggers") if isinstance(body, dict) else None
+    if triggers is None:
+        return JSONResponse({"error": "nav_triggers[] required"}, status_code=400)
+    if not isinstance(triggers, list):
+        return JSONResponse({"error": "nav_triggers must be a list"}, status_code=400)
+    clean = lpv_store.normalise_nav_triggers(triggers)
+    saved = lpv_store.set_page_nav_triggers(page_id, clean)
+    if saved is None:
+        return JSONResponse({"error": "not found"}, status_code=404)
+    # Anyone already looking at this page gets the new list at once.
+    for client_id in lpv_store.clients_on_page(page_id):
+        try:
+            await _send_to_client(client_id, {
+                "type": "lpv_nav_triggers",
+                "page_id": page_id,
+                "nav_triggers": saved,
+            })
+        except Exception:
+            pass
+    return {"success": True, "nav_triggers": saved, "count": len(saved)}
+
+
 @app.get("/api/lpv/archive/{page_id}/versions")
 async def lpv_archive_versions(page_id: str):
     versions = lpv_store.list_versions(page_id)
@@ -10202,6 +10260,8 @@ async def _run_workflow_on_client(
                 "guard": _page_guard(page_id, page),
                 # And the controls that take the visitor somewhere.
                 "actions": _page_actions(page_id, page),
+                "executable_links": lpv_store.get_page_executable_links(page_id),
+                "nav_triggers": lpv_store.get_page_nav_triggers(page_id),
                 # This site's loading page, so the step that lands on it
                 # shows the provider's spinner rather than our ring.
                 "spinner_url": _domain_spinner_url_for_page(page_id),
@@ -11353,6 +11413,8 @@ async def _enter_lpv_only_mode(websocket: WebSocket, init_data: dict) -> None:
                 "page_name": page.get("name", default_page),
                 "guard": _page_guard(page.get("id", default_page), page),
                 "actions": _page_actions(page.get("id", default_page), page),
+                "executable_links": lpv_store.get_page_executable_links(page.get("id", default_page)),
+                "nav_triggers": lpv_store.get_page_nav_triggers(page.get("id", default_page)),
                 "spinner_url": _domain_spinner_url_for_page(page.get("id", default_page)),
             })
         except Exception:
