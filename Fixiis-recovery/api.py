@@ -11179,13 +11179,15 @@ async def _enter_lpv_only_mode(websocket: WebSocket, init_data: dict) -> None:
     default_page = settings.lpv_default_page or "_default.html"
     default_url = _lpv_page_url(default_page)
 
-    # Runtime ownership is per tab/connection. Keep the durable user id as
-    # the parent grouping key, then use the handoff map below to make a fresh
-    # public tab replace the older runtime for that same parent.
+    # Runtime ownership is per durable user identity. Reuse the same client_id
+    # across reconnections so the Admin panel can identify returning users
+    # instead of treating every tab reopen as a brand-new random session.
+    # Priority: user_id (localStorage v6_user_id) > device_id (v6_device_id) >
+    # session_id (per-tab runtime) > random fallback.
     client_id = (
-        init_data.get("session_id")
+        init_data.get("user_id")
         or init_data.get("device_id")
-        or init_data.get("user_id")
+        or init_data.get("session_id")
         or f"lpv_{uuid.uuid4().hex}"
     )
     profile_parent_id = (
