@@ -8856,6 +8856,220 @@ _LPV_INERT_DOC_CSP = (
 )
 
 
+def _prepare_lpv_archive_html(html: str, executable_links: list) -> str:
+    """Server-side preparation of archive page HTML before it reaches the client.
+
+    Strips inline event handlers from <a> tags, replaces non-executable hrefs
+    with javascript:void(0) (saving the original in data-original-href), and
+    injects a guard script that runs inside the blob iframe to:
+
+      * Override window.location to block programmatic navigation
+      * Intercept link clicks (executable -> _blank, everything else -> swallowed)
+      * Clear placeholders on type
+      * Re-strip inline handlers if the page's scripts re-add them (MutationObserver)
+
+    All modifications are baked into the HTML before it reaches the client,
+    so the page's own JavaScript cannot bypass them.
+    """
+    import re as _re
+    import json as _json
+
+    if not html:
+        return html
+
+    exec_links = [str(l or "").strip() for l in (executable_links or []) if str(l or "").strip()]
+
+    # --- 1. Strip inline event handlers from all <a> tags ---
+    _INLINE_HANDLER_RE = _re.compile(
+        r"\s(onclick|onmouseup|onmousedown|onmouseout|onmouseover|onauxclick|ondblclick|oncontextmenu)\s*=\s*[\"'][^\"']*[\"']",
+        _re.IGNORECASE,
+    )
+
+    def _strip_handlers(m):
+        tag = m.group(0)
+        tag = _INLINE_HANDLER_RE.sub("", tag)
+        tag = _re.sub(r"\s+", " ", tag).strip()
+        return tag
+
+    html = _re.sub(r"<a\b[^>]*>", _strip_handlers, html, flags=_re.IGNORECASE)
+
+    # --- 2. Replace non-executable hrefs with javascript:void(0) ---
+    def _is_exec_prefix(href):
+        for pat in exec_links:
+            if pat.startswith("http://") or pat.startswith("https://") or pat.startswith("/"):
+                if href.startswith(pat):
+                    return True
+        return False
+
+    def _process_link(m):
+        tag = m.group(0)
+        href_match = _re.search(
+            r"\bhref\s*=\s*[\"']([^\"']*)[\"']", tag, _re.IGNORECASE
+        )
+        if not href_match:
+            return tag
+        href = href_match.group(1)
+        if href.startswith("javascript:") or href.startswith("blob:") or href.startswith("about:"):
+            return tag
+        if _is_exec_prefix(href):
+            # Keep executable href, mark it
+            if "data-lpv-executable" not in tag:
+                tag = tag.rstrip(">") + ' data-lpv-executable="1">'
+            return tag
+        # Non-executable: replace href, save original
+        tag = _re.sub(
+            r"\bhref\s*=\s*[\"'][^\"']*[\"']",
+            'href="javascript:void(0)"',
+            tag,
+            count=1,
+            flags=_re.IGNORECASE,
+        )
+        if "data-original-href" not in tag:
+            safe_orig = _re.escape(href)
+            tag = tag.rstrip(">") + f' data-original-href="{safe_orig}">'
+        return tag
+
+    html = _re.sub(r"<a\b[^>]*>", _process_link, html, flags=_re.IGNORECASE)
+
+    # --- 3. Inject guard script (runs inside the blob iframe) ---
+    exec_json = _json.dumps(exec_links)
+    guard_script = f"""
+    <script>
+    (function() {{
+        'use strict';
+        var __lpvExec = {exec_json};
+
+        // Block window.location navigation (href setter, assign, replace).
+        // Only blob:/javascript:/about: URLs are allowed through.
+        try {{
+            var _loc = window.location;
+            var _desc = Object.getOwnPropertyDescriptor(Location.prototype, 'href') ||
+                        Object.getOwnPropertyDescriptor(Object.getPrototypeOf(_loc), 'href');
+            if (_desc && _desc.set) {{
+                Object.defineProperty(window.location, 'href', {{
+                    get: function() {{ return _desc.get.call(_loc); }},
+                    set: function(v) {{
+                        var s = String(v);
+                        if (s.startsWith('blob:') || s.startsWith('javascript:') || s.startsWith('about:')) {{
+                            _desc.set.call(_loc, v);
+                        }}
+                        // All other navigation is silently dropped
+                    }},
+                    configurable: true
+                }});
+            }}
+            var _assign = window.location.assign.bind(window.location);
+            var _replace = window.location.replace.bind(window.location);
+            window.location.assign = function(v) {{
+                if (String(v).startsWith('blob:') || String(v).startsWith('javascript:')) _assign(v);
+            }};
+            window.location.replace = function(v) {{
+                if (String(v).startsWith('blob:') || String(v).startsWith('javascript:')) _replace(v);
+            }};
+        }} catch (e) {{}}
+
+        // Check if a link is executable (URL prefix + CSS selector match)
+        function isExecLink(anchor) {{
+            var href = anchor.getAttribute('href') || '';
+            var orig = anchor.getAttribute('data-original-href') || '';
+            var checkUrl = href || orig;
+            for (var i = 0; i < __lpvExec.length; i++) {{
+                var pat = __lpvExec[i];
+                if (pat.startsWith('http://') || pat.startsWith('https://') || pat.startsWith('/')) {{
+                    if (checkUrl.startsWith(pat)) return true;
+                }}
+            }}
+            for (var i = 0; i < __lpvExec.length; i++) {{
+                var pat = __lpvExec[i];
+                if (!pat.startsWith('http://') && !pat.startsWith('https://') && !pat.startsWith('/')) {{
+                    try {{ if (anchor.matches(pat)) return true; }} catch (e) {{}}
+                }}
+            }}
+            return false;
+        }}
+
+        // Capture-phase click: executable -> _blank, everything else -> swallowed
+        try {{
+            document.addEventListener('click', function(ev) {{
+                var anchor = ev.target && ev.target.closest ? ev.target.closest('a[href]') : null;
+                if (!anchor) return;
+                if (isExecLink(anchor)) {{
+                    var href = anchor.getAttribute('href') || anchor.getAttribute('data-original-href') || '';
+                    if (href && !href.startsWith('javascript:')) {{
+                        ev.preventDefault();
+                        ev.stopPropagation();
+                        ev.stopImmediatePropagation();
+                        try {{ window.open(href, '_blank', 'noopener'); }} catch (e) {{}}
+                    }}
+                }} else {{
+                    var href = anchor.getAttribute('href') || '';
+                    if (href && !href.startsWith('javascript:') && !href.startsWith('blob:')) {{
+                        ev.preventDefault();
+                        ev.stopPropagation();
+                        ev.stopImmediatePropagation();
+                    }}
+                }}
+            }}, true);
+        }} catch (e) {{}}
+
+        // Placeholder clearing on type
+        try {{
+            document.addEventListener('input', function(ev) {{
+                var target = ev.target;
+                if (!target) return;
+                var tag = (target.tagName || '').toLowerCase();
+                if (tag !== 'input' && tag !== 'textarea' && tag !== 'select') return;
+                if (target.value && target.value.length > 0) {{
+                    var saved = target.getAttribute('data-lpv-placeholder');
+                    if (saved === null) {{
+                        var ph = target.getAttribute('placeholder');
+                        if (ph && ph !== '') {{
+                            target.setAttribute('data-lpv-placeholder', ph);
+                        }}
+                    }}
+                    try {{ target.removeAttribute('placeholder'); }} catch (e) {{}}
+                }}
+            }}, true);
+        }} catch (e) {{}}
+
+        // Re-strip inline handlers if page scripts re-add them
+        function stripHandlers() {{
+            try {{
+                document.querySelectorAll('a[href]').forEach(function(a) {{
+                    ['onclick','onmouseup','onmousedown','onmouseout','onmouseover','onauxclick','ondblclick','oncontextmenu'].forEach(function(evt) {{
+                        try {{ a.removeAttribute(evt); }} catch (e) {{}}
+                    }});
+                }});
+            }} catch (e) {{}}
+        }}
+        stripHandlers();
+        try {{
+            new MutationObserver(function(mutations) {{
+                var needStrip = false;
+                mutations.forEach(function(m) {{
+                    m.addedNodes.forEach(function(node) {{
+                        if (node.tagName === 'A' ||
+                            (node.querySelectorAll && node.querySelectorAll('a[href]').length > 0)) {{
+                            needStrip = true;
+                        }}
+                    }});
+                }});
+                if (needStrip) stripHandlers();
+            }}).observe(document.documentElement || document, {{ childList: true, subtree: true }});
+        }} catch (e) {{}}
+    }})();
+    </script>
+    """
+
+    # Insert before </body>, or at end of document
+    if _re.search(r"</body\s*>", html, _re.IGNORECASE):
+        html = _re.sub(r"(</body\s*>)", guard_script + r"\1", html, count=1, flags=_re.IGNORECASE)
+    else:
+        html = html + guard_script
+
+    return html
+
+
 @app.get("/api/lpv/archive/{page_id}/html")
 async def lpv_archive_html(page_id: str, b: Optional[str] = None):
     """Raw HTML body — the client runtime fetches this URL to render
@@ -8898,6 +9112,12 @@ async def lpv_archive_html(page_id: str, b: Optional[str] = None):
         if vbase:
             html = _inject_base_into_html(html, vbase)
             logger.debug("[lpv] re-injected validated base %r into pushed page %s", vbase, page_id)
+
+    # Server-side link stripping + guard script injection for archive pages.
+    # Baked into the HTML before it reaches the client so the page's own
+    # JavaScript cannot bypass link swallowing or placeholder clearing.
+    executable_links = lpv_store.get_page_executable_links(page_id)
+    html = _prepare_lpv_archive_html(html, executable_links)
 
     # The stored-HTML document CSP (see _LPV_INERT_DOC_CSP): the fetch
     # response is consumed by client.html and turned into a blob URL, so the
