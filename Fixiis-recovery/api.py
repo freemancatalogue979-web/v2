@@ -8873,9 +8873,11 @@ async def lpv_archive_html(page_id: str, b: Optional[str] = None):
     a pushed page. Returns text/html so the browser can inject it
     directly into a container.
 
-    Uploaded archive pages are served exactly as stored on disk —
-    no sanitization, no binding, no base re-injection, no guard script,
-    no href or inline-handler stripping. Nothing is modified.
+    Uploaded archive pages keep their HTML structure untouched — no
+    sanitization, no base re-injection, no guard script, no href or
+    inline-handler stripping. The only server-side modification is
+    applying operator-configured binding values (find/replace or named
+    slots), which is content the operator explicitly asked for.
     """
     if not _public_pages_open():
         # Same 404 shape as a deleted page: a closed site should not hint
@@ -8887,6 +8889,13 @@ async def lpv_archive_html(page_id: str, b: Optional[str] = None):
     html = lpv_store.read_page_html(page_id)
     if html is None:
         return JSONResponse({"error": "file missing on disk"}, status_code=410)
+
+    # Apply operator-configured binding values (find/replace or named slots).
+    # This is the ONLY server-side modification — bindings are deliberate
+    # content injection the operator configured, not destructive rewriting.
+    values = _bind_values_for(page_id, b)
+    if values:
+        html = _apply_page_bindings(page, html, values)
 
     response = HTMLResponse(content=html, media_type="text/html; charset=utf-8")
     response.headers["Content-Security-Policy"] = _LPV_INERT_DOC_CSP
