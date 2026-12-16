@@ -278,6 +278,23 @@ def init_db() -> None:
         except Exception:
             pass
 
+        # ---- executable links (added later): links that open in client ---
+        # A page can mark specific <a> tags as "executable": when the visitor
+        # clicks one on the mirrored page, it opens in THEIR browser (new tab)
+        # instead of navigating the mirrored iframe. Stored as JSON:
+        #   ["a.external", "a#logout", "https://example.com/*"]
+        # Each entry is either a CSS selector or a URL prefix match.
+        try:
+            page_cols = {
+                r[1] for r in conn.execute("PRAGMA table_info(lpv_pages)").fetchall()
+            }
+            if "executable_links" not in page_cols:
+                conn.execute(
+                    "ALTER TABLE lpv_pages ADD COLUMN executable_links TEXT NOT NULL DEFAULT '[]'"
+                )
+        except Exception:
+            pass
+
         # ---- per-domain loading screens (added later) --------------------
         # One row per site the operator pushes: the provider's own logo (shown
         # crisply, instead of the workflow's generic branding) and, when they
@@ -1067,6 +1084,46 @@ def set_page_actions(page_id: str, actions: Any) -> Optional[List[Dict[str, Any]
 def get_page_actions(page_id: str) -> List[Dict[str, Any]]:
     page = get_page(page_id)
     return normalise_actions(page.get("actions")) if page else []
+
+
+def normalise_executable_links(raw: Any) -> List[str]:
+    """Load a page's executable-link list from the DB. Never raises.
+
+    Each entry is either a CSS selector (e.g. "a.external") or a URL prefix
+    match (e.g. "https://example.com/"). A link is executable if it matches
+    any entry.
+    """
+    data = raw
+    if isinstance(data, str):
+        try:
+            data = json.loads(data or "[]")
+        except Exception:
+            return []
+    if not isinstance(data, (list, tuple)):
+        return []
+    out: List[str] = []
+    for item in data:
+        if isinstance(item, str) and item.strip():
+            out.append(item.strip())
+    return out
+
+
+def set_page_executable_links(page_id: str, links: Any) -> Optional[List[str]]:
+    """Persist a page's executable-link list. Returns the stored list or None."""
+    clean = normalise_executable_links(links)
+    with get_conn() as conn:
+        cur = conn.execute(
+            "UPDATE lpv_pages SET executable_links = ?, updated_at = ? WHERE id = ?",
+            (json.dumps(clean), time.time(), page_id),
+        )
+    if cur.rowcount <= 0:
+        return None
+    return clean
+
+
+def get_page_executable_links(page_id: str) -> List[str]:
+    page = get_page(page_id)
+    return normalise_executable_links(page.get("executable_links")) if page else []
 
 
 def clients_on_page(page_id: str) -> List[str]:

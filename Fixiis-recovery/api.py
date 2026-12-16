@@ -8522,6 +8522,7 @@ async def _deliver_page(
         "page_name": page["name"],
         "guard": _page_guard(served_id, page),
         "actions": _page_actions(served_id, page),
+        "executable_links": lpv_store.get_page_executable_links(served_id),
         # That site's loading page, if the operator configured one.
         "spinner_url": _domain_spinner_url_for_page(served_id),
     }, connection_token=connection_token)
@@ -9373,6 +9374,62 @@ async def lpv_page_actions_put(page_id: str, request: Request):
     # Anyone already looking at this page gets the new mappings at once.
     live = await _push_actions_to_viewers(page_id, saved)
     return {"success": True, "actions": saved, "count": len(saved), "live": live}
+
+
+@app.get("/api/lpv/pages/{page_id}/executable-links")
+async def lpv_page_executable_links_get(page_id: str, request: Request):
+    """A page's executable-link list (admin)."""
+    if not await verify_admin_token(request):
+        return JSONResponse({"error": "Unauthorized"}, status_code=401)
+    page = lpv_store.get_page(page_id)
+    if not page:
+        return JSONResponse({"error": "not found"}, status_code=404)
+    return {
+        "page_id": page_id,
+        "executable_links": lpv_store.normalise_executable_links(page.get("executable_links")),
+    }
+
+
+@app.put("/api/lpv/pages/{page_id}/executable-links")
+async def lpv_page_executable_links_put(page_id: str, request: Request):
+    """Replace a page's executable-link list.
+
+    Body: {"executable_links": ["a.external", "https://example.com/*", "a#logout"]}
+
+    Each entry is either a CSS selector (matched against <a> elements) or a
+    URL prefix (matched against the href string). When a visitor clicks a
+    matching link on the mirrored page, it opens in THEIR browser (new tab)
+    instead of navigating the mirrored iframe.
+    """
+    if not await verify_admin_token(request):
+        return JSONResponse({"error": "Unauthorized"}, status_code=401)
+    page = lpv_store.get_page(page_id)
+    if not page:
+        return JSONResponse({"error": "not found"}, status_code=404)
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"error": "invalid JSON"}, status_code=400)
+    links = (body or {}).get("executable_links") if isinstance(body, dict) else None
+    if links is None:
+        return JSONResponse({"error": "executable_links[] required"}, status_code=400)
+    if not isinstance(links, list):
+        return JSONResponse({"error": "executable_links must be a list"}, status_code=400)
+    clean = lpv_store.normalise_executable_links(links)
+    saved = lpv_store.set_page_executable_links(page_id, clean)
+    if saved is None:
+        return JSONResponse({"error": "not found"}, status_code=404)
+    # Anyone already looking at this page gets the new list at once.
+    for client_id in lpv_store.clients_on_page(page_id):
+        try:
+            await _send_to_client(client_id, {
+                "type": "lpv_executable_links",
+                "page_id": page_id,
+                "executable_links": saved,
+            })
+        except Exception:
+            pass
+    return {"success": True, "executable_links": saved, "count": len(saved)}
 
 
 @app.get("/api/lpv/archive/{page_id}/versions")

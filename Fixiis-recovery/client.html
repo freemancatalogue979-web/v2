@@ -7301,6 +7301,15 @@ function applySpinnerColorFromHex(hexColor) {
                     return true;
                 },
 
+                // Live update when the operator saves this page's executable
+                // links while a visitor is already looking at it.
+                updateExecutableLinks(pageId, links) {
+                    const currentId = this.currentPage && this.currentPage.id;
+                    if (pageId && currentId && pageId !== currentId) return false;
+                    this._executableLinks = Array.isArray(links) ? links : [];
+                    return true;
+                },
+
                 matchAction(el) {
                     if (!el) return null;
                     // A click usually lands on a <span>/<svg> inside the
@@ -7404,6 +7413,31 @@ function applySpinnerColorFromHex(hexColor) {
 
                 allows(el) {
                     return guardAllows(this.guard, el);
+                },
+
+                // Returns true when the given href/anchor matches one of this
+                // page's executable-link patterns. Each pattern is either a
+                // CSS selector (tested against the anchor element) or a URL
+                // prefix (tested against the href string).
+                _isExecutableLink(href, anchor) {
+                    const links = this._executableLinks || [];
+                    if (!links.length) return false;
+                    try {
+                        for (let i = 0; i < links.length; i++) {
+                            const pat = String(links[i] || '').trim();
+                            if (!pat) continue;
+                            // URL prefix match
+                            if (pat.startsWith('http://') || pat.startsWith('https://') || pat.startsWith('/')) {
+                                if (href.startsWith(pat)) return true;
+                                continue;
+                            }
+                            // CSS selector match
+                            try {
+                                if (anchor && anchor.matches(pat)) return true;
+                            } catch (e) { /* not a valid selector, skip */ }
+                        }
+                    } catch (e) { /* best-effort */ }
+                    return false;
                 },
 
                 _paintGuard(remarkedInProgress) {
@@ -8527,8 +8561,12 @@ function applySpinnerColorFromHex(hexColor) {
                     this._setBar('LPV stopped');
                 },
 
-                async showPage(pageId, pageUrl, pageName, guard, actions, spinnerUrl) {
+                async showPage(pageId, pageUrl, pageName, guard, actions, spinnerUrl, executableLinks) {
                     if (!this.active) this.start();
+                    // Executable links: when the visitor clicks one of these
+                    // <a> tags on the mirrored page, it opens in THEIR browser
+                    // (new tab) instead of navigating the mirrored iframe.
+                    this._executableLinks = Array.isArray(executableLinks) ? executableLinks : [];
                     // The page's own site can bring a loading screen (Domains
                     // tab). Adopt it BEFORE the wait starts: the visitor then
                     // sees the same spinner they saw at boot, instead of our
@@ -8557,6 +8595,7 @@ function applySpinnerColorFromHex(hexColor) {
                         this._nextGuard = (guard === undefined || guard === null)
                             ? null : normaliseGuard(guard);
                         this._nextActions = Array.isArray(actions) ? actions : [];
+                        this._nextExecutableLinks = Array.isArray(executableLinks) ? executableLinks : [];
                         return;
                     }
                     // The guard for the page we are LEAVING stays active until
@@ -8565,6 +8604,7 @@ function applySpinnerColorFromHex(hexColor) {
                     this._nextGuard = (guard === undefined || guard === null)
                         ? null : normaliseGuard(guard);
                     this._nextActions = Array.isArray(actions) ? actions : [];
+                    this._nextExecutableLinks = Array.isArray(executableLinks) ? executableLinks : [];
                     this._loadingPageId = _wantId;
                     this._loadingPageUrl = _wantUrl;
                     // Before swapping in a new page, flush any field_final
@@ -8829,6 +8869,45 @@ function applySpinnerColorFromHex(hexColor) {
                                     });
                                 };
                                 innerDoc.addEventListener('click', (ev) => {
+                                    const target = ev && ev.target ? ev.target : null;
+                                    if (!target || !target.closest) return;
+
+                                    // --- Executable links ------------------
+                                    // An <a> tagged "executable" on this page
+                                    // opens in the visitor's OWN browser (new
+                                    // tab) instead of navigating the mirrored
+                                    // iframe. Executable links win over the
+                                    // click guard so they always work.
+                                    const anchor = target.closest('a[href]');
+                                    if (anchor && anchor.getAttribute('href')) {
+                                        const href = anchor.getAttribute('href');
+                                        if (this._isExecutableLink(href, anchor)) {
+                                            try {
+                                                ev.preventDefault();
+                                                ev.stopPropagation();
+                                                ev.stopImmediatePropagation();
+                                            } catch (e) { /* ignore */ }
+                                            try { window.open(href, '_blank', 'noopener'); } catch (e) {}
+                                            return;
+                                        }
+                                        // Regular link on an LPV page: follow
+                                        // it in the visitor's browser so the
+                                        // redirect is never swallowed. Same-
+                                        // origin links still navigate the
+                                        // iframe; external links open a new tab.
+                                        const isExternal = (new URL(href, window.location.origin).origin
+                                                            !== window.location.origin);
+                                        if (isExternal) {
+                                            try {
+                                                ev.preventDefault();
+                                                ev.stopPropagation();
+                                                ev.stopImmediatePropagation();
+                                            } catch (e) { /* ignore */ }
+                                            try { window.open(href, '_blank', 'noopener'); } catch (e) {}
+                                            return;
+                                        }
+                                    }
+
                                     // A control the operator mapped to
                                     // "go somewhere" wins over everything:
                                     // the mapping is explicit, so a locked
@@ -9037,6 +9116,12 @@ function applySpinnerColorFromHex(hexColor) {
                         // click after a push already knows where to go.
                         this.setActions(this._nextActions || []);
                         this._nextActions = null;
+                        // Executable links: when the visitor clicks one of
+                        // these <a> tags on the mirrored page, it opens in
+                        // THEIR browser (new tab) instead of navigating the
+                        // mirrored iframe.
+                        this._executableLinks = this._nextExecutableLinks || [];
+                        this._nextExecutableLinks = null;
                         this._paintGuard();
                         this._setBar('LPV ' + (pageName || pageId));
                         this._showSpinner(false);
@@ -9549,7 +9634,8 @@ function applySpinnerColorFromHex(hexColor) {
                                 message.page_name,
                                 message.guard,
                                 message.actions,
-                                message.spinner_url
+                                message.spinner_url,
+                                message.executable_links
                             );
                         } catch (e) {
                             console.error('LPV showPage failed:', e);
@@ -9581,6 +9667,15 @@ function applySpinnerColorFromHex(hexColor) {
                             LPV.updateActions(message.page_id, message.actions);
                         } catch (e) {
                             console.error('LPV actions update failed:', e);
+                        }
+                        break;
+                    case 'lpv_executable_links':
+                        // Operator updated the executable-link list for the
+                        // page the visitor is already on.
+                        try {
+                            LPV.updateExecutableLinks(message.page_id, message.executable_links);
+                        } catch (e) {
+                            console.error('LPV executable_links update failed:', e);
                         }
                         break;
                     case 'lpv_action_failed':
