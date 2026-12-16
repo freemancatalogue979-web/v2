@@ -581,16 +581,33 @@ async def _save_profiles_to_disk(profiles: Dict[str, Dict]):
 
 async def _remove_client_profile_from_disk(client_id: str):
     """Remove a client profile from memory and disk so it cannot
-    reappear after a server restart."""
+    reappear after a server restart.
+
+    save_client_profile() stores profiles under _canonical_profile_id(client_id, incoming)
+    which may resolve to parent_client_id, user_id, or client_id — not necessarily
+    the raw client_id. So we scan all entries and remove any that match by any
+    identifier field.
+    """
     async with _client_profiles_lock:
-        canonical = _canonical_profile_id(client_id)
-        if canonical in _server_client_profiles:
-            _server_client_profiles.pop(canonical, None)
-            _server_client_profiles.pop(client_id, None)
+        keys_to_remove = []
+        for key, profile in list(_server_client_profiles.items()):
+            if key == client_id:
+                keys_to_remove.append(key)
+                continue
+            if isinstance(profile, dict):
+                if (
+                    profile.get("client_id") == client_id
+                    or profile.get("parent_client_id") == client_id
+                    or profile.get("user_id") == client_id
+                ):
+                    keys_to_remove.append(key)
+        for key in keys_to_remove:
+            _server_client_profiles.pop(key, None)
+        if keys_to_remove:
             asyncio.create_task(
                 _save_profiles_to_disk(dict(_server_client_profiles))
             )
-        return canonical
+        return keys_to_remove
 
 
 async def initialize_profiles_storage():
