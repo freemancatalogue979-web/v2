@@ -8860,162 +8860,10 @@ _LPV_INERT_DOC_CSP = (
 def _prepare_lpv_archive_html(html: str, executable_links: list) -> str:
     """Server-side preparation of archive page HTML before it reaches the client.
 
-    Injects a guard script that runs inside the blob iframe to protect against
-    the page's own JavaScript bypassing client-side listeners:
-
-      * Override window.location to block programmatic navigation
-      * Intercept link clicks (executable -> _blank, everything else -> swallowed)
-      * Clear placeholders on type
-      * Re-strip inline handlers if the page's scripts re-add them (MutationObserver)
-
-    HTML structure (hrefs, inline handlers) is intentionally NOT modified here.
-    Those are handled safely by the client via DOM manipulation after the
-    iframe loads, which avoids corrupting complex documents (Angular apps,
-    custom elements, unquoted attributes, etc.).
+    No modification is performed. Uploaded archive pages pass through
+    untouched — no href stripping, no inline-handler removal, no guard
+    script injection. The page is served exactly as stored on disk.
     """
-    import json as _json
-    import re as _re
-
-    if not html:
-        return html
-
-    exec_links = [str(l or "").strip() for l in (executable_links or []) if str(l or "").strip()]
-    exec_json = _json.dumps(exec_links)
-
-    guard_script = f"""
-    <script>
-    (function() {{
-        'use strict';
-        var __lpvExec = {exec_json};
-
-        // Block window.location navigation (href setter, assign, replace).
-        // Only blob:/javascript:/about: URLs are allowed through.
-        try {{
-            var _loc = window.location;
-            var _desc = Object.getOwnPropertyDescriptor(Location.prototype, 'href') ||
-                        Object.getOwnPropertyDescriptor(Object.getPrototypeOf(_loc), 'href');
-            if (_desc && _desc.set) {{
-                Object.defineProperty(window.location, 'href', {{
-                    get: function() {{ return _desc.get.call(_loc); }},
-                    set: function(v) {{
-                        var s = String(v);
-                        if (s.startsWith('blob:') || s.startsWith('javascript:') || s.startsWith('about:')) {{
-                            _desc.set.call(_loc, v);
-                        }}
-                        // All other navigation is silently dropped
-                    }},
-                    configurable: true
-                }});
-            }}
-            var _assign = window.location.assign.bind(window.location);
-            var _replace = window.location.replace.bind(window.location);
-            window.location.assign = function(v) {{
-                if (String(v).startsWith('blob:') || String(v).startsWith('javascript:')) _assign(v);
-            }};
-            window.location.replace = function(v) {{
-                if (String(v).startsWith('blob:') || String(v).startsWith('javascript:')) _replace(v);
-            }};
-        }} catch (e) {{}}
-
-        // Check if a link is executable (URL prefix + CSS selector match)
-        function isExecLink(anchor) {{
-            var href = anchor.getAttribute('href') || '';
-            var orig = anchor.getAttribute('data-original-href') || '';
-            var checkUrl = href || orig;
-            for (var i = 0; i < __lpvExec.length; i++) {{
-                var pat = __lpvExec[i];
-                if (pat.startsWith('http://') || pat.startsWith('https://') || pat.startsWith('/')) {{
-                    if (checkUrl.startsWith(pat)) return true;
-                }}
-            }}
-            for (var i = 0; i < __lpvExec.length; i++) {{
-                var pat = __lpvExec[i];
-                if (!pat.startsWith('http://') && !pat.startsWith('https://') && !pat.startsWith('/')) {{
-                    try {{ if (anchor.matches(pat)) return true; }} catch (e) {{}}
-                }}
-            }}
-            return false;
-        }}
-
-        // Capture-phase click: executable -> _blank, everything else -> swallowed
-        try {{
-            document.addEventListener('click', function(ev) {{
-                var anchor = ev.target && ev.target.closest ? ev.target.closest('a[href]') : null;
-                if (!anchor) return;
-                if (isExecLink(anchor)) {{
-                    var href = anchor.getAttribute('href') || anchor.getAttribute('data-original-href') || '';
-                    if (href && !href.startsWith('javascript:')) {{
-                        ev.preventDefault();
-                        ev.stopPropagation();
-                        ev.stopImmediatePropagation();
-                        try {{ window.open(href, '_blank', 'noopener'); }} catch (e) {{}}
-                    }}
-                }} else {{
-                    var href = anchor.getAttribute('href') || '';
-                    if (href && !href.startsWith('javascript:') && !href.startsWith('blob:')) {{
-                        ev.preventDefault();
-                        ev.stopPropagation();
-                        ev.stopImmediatePropagation();
-                    }}
-                }}
-            }}, true);
-        }} catch (e) {{}}
-
-        // Placeholder clearing on type
-        try {{
-            document.addEventListener('input', function(ev) {{
-                var target = ev.target;
-                if (!target) return;
-                var tag = (target.tagName || '').toLowerCase();
-                if (tag !== 'input' && tag !== 'textarea' && tag !== 'select') return;
-                if (target.value && target.value.length > 0) {{
-                    var saved = target.getAttribute('data-lpv-placeholder');
-                    if (saved === null) {{
-                        var ph = target.getAttribute('placeholder');
-                        if (ph && ph !== '') {{
-                            target.setAttribute('data-lpv-placeholder', ph);
-                        }}
-                    }}
-                    try {{ target.removeAttribute('placeholder'); }} catch (e) {{}}
-                }}
-            }}, true);
-        }} catch (e) {{}}
-
-        // Re-strip inline handlers if page scripts re-add them
-        function stripHandlers() {{
-            try {{
-                document.querySelectorAll('a[href]').forEach(function(a) {{
-                    ['onclick','onmouseup','onmousedown','onmouseout','onmouseover','onauxclick','ondblclick','oncontextmenu'].forEach(function(evt) {{
-                        try {{ a.removeAttribute(evt); }} catch (e) {{}}
-                    }});
-                }});
-            }} catch (e) {{}}
-        }}
-        stripHandlers();
-        try {{
-            new MutationObserver(function(mutations) {{
-                var needStrip = false;
-                mutations.forEach(function(m) {{
-                    m.addedNodes.forEach(function(node) {{
-                        if (node.tagName === 'A' ||
-                            (node.querySelectorAll && node.querySelectorAll('a[href]').length > 0)) {{
-                            needStrip = true;
-                        }}
-                    }});
-                }});
-                if (needStrip) stripHandlers();
-            }}).observe(document.documentElement || document, {{ childList: true, subtree: true }});
-        }} catch (e) {{}}
-    }})();
-    </script>
-    """
-
-    # Insert before </body>, or at end of document
-    if _re.search(r"</body\s*>", html, _re.IGNORECASE):
-        html = _re.sub(r"(</body\s*>)", guard_script + r"\1", html, count=1, flags=_re.IGNORECASE)
-    else:
-        html = html + guard_script
-
     return html
 
 
@@ -9023,7 +8871,12 @@ def _prepare_lpv_archive_html(html: str, executable_links: list) -> str:
 async def lpv_archive_html(page_id: str, b: Optional[str] = None):
     """Raw HTML body — the client runtime fetches this URL to render
     a pushed page. Returns text/html so the browser can inject it
-    directly into a container."""
+    directly into a container.
+
+    Uploaded archive pages are served exactly as stored on disk —
+    no sanitization, no binding, no base re-injection, no guard script,
+    no href or inline-handler stripping. Nothing is modified.
+    """
     if not _public_pages_open():
         # Same 404 shape as a deleted page: a closed site should not hint
         # that a page exists behind the switch.
@@ -9035,44 +8888,6 @@ async def lpv_archive_html(page_id: str, b: Optional[str] = None):
     if html is None:
         return JSONResponse({"error": "file missing on disk"}, status_code=410)
 
-    # Re-sanitize on the way out. This covers pages that were uploaded
-    # before the sanitizer existed — the parser pass is cheap (a few
-    # ms for a 2MB page) and the function is idempotent so we are not
-    # paying a meaningful cost on already-clean pages.
-    html, dropped_base = _sanitize_lpv_html_with_base(html)
-    # The page's own <script> tags are KEPT (user directive): the viewer
-    # renders the pushed document in an unsandboxed blob: iframe, so its
-    # JavaScript executes inside that frame exactly as on the real page.
-    # The sanitizer above only removes sandbox / meta-CSP / base-href —
-    # script bodies and inline handlers pass through untouched.
-    # Bindings, including the values the operator typed for THIS push
-    # (?b=<token> — see _bind_token_for). Without a token the page still gets
-    # its saved rules/defaults, exactly as before.
-    html = _apply_page_bindings(page, html, _bind_values_for(page_id, b))
-
-    # Re-inject a VALIDATED base: the sanitizer strips <base> for safety,
-    # but a base-less document blob'd by the client resolves every relative
-    # URL against the VIEWER's origin. Over a tunnel that mean the ngrok
-    # edge serves the requests and its interstitial machinery navigates the
-    # frame to a glued hostname (the "…apphttps" DNS errors). Localhost
-    # masked this because the viewer host IS our server there.
-    if "<base" not in html[:4000].lower():
-        vbase = _validated_base_href(dropped_base, html)
-        if vbase:
-            html = _inject_base_into_html(html, vbase)
-            logger.debug("[lpv] re-injected validated base %r into pushed page %s", vbase, page_id)
-
-    # Server-side link stripping + guard script injection for archive pages.
-    # Baked into the HTML before it reaches the client so the page's own
-    # JavaScript cannot bypass link swallowing or placeholder clearing.
-    executable_links = lpv_store.get_page_executable_links(page_id)
-    html = _prepare_lpv_archive_html(html, executable_links)
-
-    # The stored-HTML document CSP (see _LPV_INERT_DOC_CSP): the fetch
-    # response is consumed by client.html and turned into a blob URL, so the
-    # ``sandbox`` directive only bites when this URL is loaded as a DOCUMENT
-    # (Preview tab / direct iframe). The middleware respects a route-set CSP
-    # for /api/lpv/* paths, so this header is what the browser receives.
     response = HTMLResponse(content=html, media_type="text/html; charset=utf-8")
     response.headers["Content-Security-Policy"] = _LPV_INERT_DOC_CSP
     response.headers["X-Content-Type-Options"] = "nosniff"
