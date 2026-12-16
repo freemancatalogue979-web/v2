@@ -17094,6 +17094,129 @@ function lpvFormatBytes(n) {
                 }
             }
 
+            // ----- Executable links: links that open in the client's browser ---
+            // When a visitor clicks an executable <a> on a mirrored LPV page,
+            // it opens in THEIR browser (new tab) instead of navigating the
+            // mirrored iframe.
+            let lpvExecPageId = null;
+
+            function lpvExecOverlay() {
+                let ov = document.getElementById('lpv-exec-overlay');
+                if (!ov) {
+                    ov = document.createElement('div');
+                    ov.id = 'lpv-exec-overlay';
+                    ov.className = 'lpv-bind-overlay';
+                    ov.innerHTML =
+                        '<div class="lpv-bind-modal">' +
+                        '  <div class="lpv-bind-head"><div class="lpv-bind-title">Executable links</div>' +
+                        '    <button class="lpv-btn" id="lpv-exec-close">✕</button></div>' +
+                        '  <div class="lpv-bind-page" id="lpv-exec-page"></div>' +
+                        '  <div class="lpv-bind-legend">' +
+                        '    <span>Each pattern opens the matching <code>&lt;a&gt;</code> in the visitor\'s own browser</span>' +
+                        '    <span>(new tab) instead of the mirrored iframe.</span>' +
+                        '  </div>' +
+                        '  <div class="lpv-bind-rows" id="lpv-exec-rows"></div>' +
+                        '  <div class="lpv-bind-foot">' +
+                        '    <button class="lpv-btn" id="lpv-exec-add">＋ Add pattern</button>' +
+                        '    <button class="lpv-btn primary" id="lpv-exec-save">Save</button>' +
+                        '  </div>' +
+                        '  <div class="lpv-bind-hint">Each entry is either a CSS selector (e.g. <code>a.external</code>, <code>a#logout</code>) or a URL prefix (e.g. <code>https://example.com/</code>).</div>' +
+                        '</div>';
+                    document.body.appendChild(ov);
+                    ov.addEventListener('mousedown', (ev) => { if (ev.target === ov) lpvExecClose(); });
+                    document.getElementById('lpv-exec-close').onclick = lpvExecClose;
+                    document.getElementById('lpv-exec-add').onclick = () => {
+                        const empty = rows.querySelector('.lpv-bind-empty');
+                        if (empty) empty.remove();
+                        rows.appendChild(lpvExecRow({ pattern: '' }));
+                    };
+                    document.getElementById('lpv-exec-save').onclick = lpvExecSave;
+                }
+                return ov;
+            }
+
+            let lpvExecRows = null;
+
+            function lpvExecRow(link) {
+                link = link || { pattern: '' };
+                if (!lpvExecRows) lpvExecRows = document.getElementById('lpv-exec-rows');
+                const empty = lpvExecRows.querySelector('.lpv-bind-empty');
+                if (empty) empty.remove();
+                const row = document.createElement('div');
+                row.className = 'lpv-exec-row';
+                row.innerHTML =
+                    '<input class="lpv-exec-pattern" spellcheck="false" placeholder="a.external  or  https://example.com/" value="' + escapeHtml(link.pattern || '') + '">' +
+                    '<button class="lpv-bind-del" title="Remove this pattern">✕</button>';
+                row.querySelector('.lpv-bind-del').onclick = () => {
+                    row.remove();
+                    if (!lpvExecRows.querySelector('.lpv-exec-row'))
+                        lpvExecRows.innerHTML = '<div class="lpv-bind-empty">No executable links — links open in the iframe</div>';
+                };
+                lpvExecRows.appendChild(row);
+                return row;
+            }
+
+            function lpvExecReadRows() {
+                const links = [];
+                for (const row of document.querySelectorAll('#lpv-exec-rows .lpv-exec-row')) {
+                    const pattern = row.querySelector('.lpv-exec-pattern').value.trim();
+                    if (!pattern) continue;
+                    links.push(pattern);
+                }
+                return links;
+            }
+
+            async function lpvExecOpen(pageId) {
+                lpvExecPageId = pageId;
+                const ov = lpvExecOverlay();
+                const page = (LPV_STATE.archive || []).find(p => p.id === pageId);
+                document.getElementById('lpv-exec-page').textContent =
+                    page ? (page.name + '  ·  ' + pageId) : pageId;
+                lpvExecRows = document.getElementById('lpv-exec-rows');
+                let links = [];
+                try {
+                    const r = await serverFetch('/api/lpv/pages/' + pageId + '/executable-links');
+                    const j = await r.json();
+                    if (r.ok && Array.isArray(j.executable_links)) links = j.executable_links;
+                } catch (e) {
+                    links = page.executable_links || [];
+                }
+                lpvExecRows.innerHTML = '';
+                if (!links.length) links = [{ pattern: '' }];
+                links.forEach(l => lpvExecRow({ pattern: l }));
+                ov.classList.add('open');
+            }
+
+            function lpvExecClose() {
+                const ov = document.getElementById('lpv-exec-overlay');
+                if (ov) ov.classList.remove('open');
+                lpvExecPageId = null;
+            }
+
+            async function lpvExecSave() {
+                if (!lpvExecPageId) return;
+                const links = lpvExecReadRows();
+                try {
+                    const resp = await serverFetch('/api/lpv/pages/' + lpvExecPageId + '/executable-links', {
+                        method: 'PUT',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ executable_links: links })
+                    });
+                    const j = await resp.json();
+                    if (!resp.ok) throw new Error(j.error || ('HTTP ' + resp.status));
+                    const savedId = lpvExecPageId;
+                    const page = (LPV_STATE.archive || []).find(p => p.id === savedId);
+                    if (page) page.executable_links = j.executable_links || links;
+                    lpvExecClose();
+                    lpvRenderArchive();
+                    showToast(links.length
+                        ? links.length + ' executable link pattern(s) saved'
+                        : 'No executable links — links open in the iframe', 'success');
+                } catch (e) {
+                    showToast('Save executable links failed: ' + e.message, 'error');
+                }
+            }
+
             // ----- Edit an archive's HTML ---------------------------------
             // Re-uploading content for an existing page keeps its id, name,
             // bindings, guard, click actions and device pairing: only the
@@ -18632,6 +18755,9 @@ function lpvFormatBytes(n) {
                 });
                 list.querySelectorAll('[data-bind]').forEach(b => {
                     b.onclick = () => lpvBindOpen(b.dataset.bind);
+                });
+                list.querySelectorAll('[data-exec]').forEach(b => {
+                    b.onclick = () => lpvExecOpen(b.dataset.exec);
                 });
             }
 
