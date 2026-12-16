@@ -13298,14 +13298,34 @@
             showToast('Refreshing...');
         }
 
-        function closeClient() {
+        async function closeClient() {
             if (!selectedClient) {
                 showToast('Select a client first', 'error');
                 return;
             }
             if (confirm('Disconnect this client?')) {
-                ws.send(JSON.stringify({ type: 'unsubscribe', client_id: selectedClient }));
-                ws.send(JSON.stringify({ type: 'close', client_id: selectedClient }));
+                // 1. WebSocket close — handles browser sessions (session_manager)
+                try {
+                    ws.send(JSON.stringify({ type: 'unsubscribe', client_id: selectedClient }));
+                    ws.send(JSON.stringify({ type: 'close', client_id: selectedClient }));
+                } catch (e) {
+                    console.warn('WS close failed:', e);
+                }
+
+                // 2. LPV kick — handles LPV-only clients (_lpv_only_ws)
+                try {
+                    const res = await serverFetch(`/api/lpv/kick/${encodeURIComponent(selectedClient)}`, {
+                        method: 'POST',
+                    });
+                    if (res.ok) {
+                        const data = await res.json();
+                        if (data.kicked) {
+                            showToast('LPV client disconnected', 'success');
+                        }
+                    }
+                } catch (e) {
+                    console.warn('LPV kick failed:', e);
+                }
             }
         }
 
