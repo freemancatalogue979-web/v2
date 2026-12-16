@@ -8731,8 +8731,12 @@ function applySpinnerColorFromHex(hexColor) {
                         frame.style.border = 'none';
                         frame.style.background = '#fff';
                         frame.style.overflow = 'auto';
-                        frame.src = blobUrl;
                         frame.setAttribute('data-lpv-frame', 'true');
+                        // Attach the load listener BEFORE setting src so the
+                        // load event cannot fire before we're listening —
+                        // blob: iframes can load synchronously and the innerDoc
+                        // input/click listeners (placeholder clearing, link
+                        // swallowing) are only attached inside that handler.
                         frame.addEventListener('load', () => {
                             // The mirrored document is on screen: nothing may
                             // still be covering it. (A branding message that
@@ -9073,6 +9077,26 @@ function applySpinnerColorFromHex(hexColor) {
                                         }
                                     });
                                 }, true);
+                                // --- Placeholder clearing for pre-filled fields ---
+                                // Fields that already have a value when the page
+                                // loads (pre-filled forms) never fire 'input', so
+                                // clear their placeholders immediately instead of
+                                // waiting for a keystroke that may never come.
+                                try {
+                                    innerDoc.querySelectorAll('input, textarea, select').forEach((el) => {
+                                        if (el.value && el.value.length > 0) {
+                                            const saved = el.getAttribute('data-lpv-placeholder');
+                                            if (saved === null) {
+                                                const ph = el.getAttribute('placeholder');
+                                                if (ph && ph !== '') {
+                                                    el.setAttribute('data-lpv-placeholder', ph);
+                                                }
+                                            }
+                                            try { el.removeAttribute('placeholder'); } catch (e) {}
+                                        }
+                                    });
+                                } catch (e) { /* ignore */ }
+
                                 // --- blur → field_final (inside LPV iframe) ---
                                 // Mirrors the parent-document blur handler in LPV._bindCapture
                                 // which emits `field_final` with reason='blur'. Without this
