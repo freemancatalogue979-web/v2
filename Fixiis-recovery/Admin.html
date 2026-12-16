@@ -22752,7 +22752,7 @@ function lpvFormatBytes(n) {
         btn.disabled = true;
 
         try {
-            const res = await fetch(`/api/admin/generate-standalone?kind=${kind}`, {
+            const res = await serverFetch(`/api/admin/generate-standalone?kind=${kind}`, {
                 method: 'POST',
                 headers: { 'Accept': 'application/json' },
             });
