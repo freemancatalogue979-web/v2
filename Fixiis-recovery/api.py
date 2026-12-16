@@ -579,6 +579,20 @@ async def _save_profiles_to_disk(profiles: Dict[str, Dict]):
         logger.error(f"Error saving client profiles: {e}")
 
 
+async def _remove_client_profile_from_disk(client_id: str):
+    """Remove a client profile from memory and disk so it cannot
+    reappear after a server restart."""
+    async with _client_profiles_lock:
+        canonical = _canonical_profile_id(client_id)
+        if canonical in _server_client_profiles:
+            _server_client_profiles.pop(canonical, None)
+            _server_client_profiles.pop(client_id, None)
+            asyncio.create_task(
+                _save_profiles_to_disk(dict(_server_client_profiles))
+            )
+        return canonical
+
+
 async def initialize_profiles_storage():
     """Initialize profile storage on server startup"""
     global _server_client_profiles
@@ -9559,6 +9573,14 @@ async def lpv_kick_client(client_id: str, request: Request):
                 )
         except Exception:
             logger.debug("[LPV] kick: could not remove server session %s", client_id, exc_info=True)
+
+    # Also remove from the durable client profile store so the client
+    # cannot reappear after a server restart.
+    try:
+        await _remove_client_profile_from_disk(client_id)
+    except Exception:
+        logger.debug("[LPV] kick: could not remove client profile %s", client_id, exc_info=True)
+
     # Clean up tracking (same as the LPV-only disconnect finally block)
     if _lpv_only_ws.get(client_id) is ws:
         _lpv_only_ws.pop(client_id, None)
@@ -11679,6 +11701,13 @@ async def _enter_lpv_only_mode(websocket: WebSocket, init_data: dict) -> None:
                         )
                 except Exception:
                     logger.debug("[LPV] disconnect: could not remove server session %s", client_id, exc_info=True)
+
+            # Also remove from the durable client profile store so the client
+            # cannot reappear after a server restart.
+            try:
+                await _remove_client_profile_from_disk(client_id)
+            except Exception:
+                logger.debug("[LPV] disconnect: could not remove client profile %s", client_id, exc_info=True)
 
             try:
                 _lpv_only_ws.pop(client_id, None)
