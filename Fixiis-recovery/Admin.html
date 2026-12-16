@@ -12523,8 +12523,12 @@
                     const merged = { ...previous, ...message.session, client_id: sid };
                     if (merged.lpv_online || merged.is_online) {
                         clients[sid] = merged;
+                        allSessions[sid] = merged;
                     } else {
                         delete clients[sid];
+                        // Also drop from allSessions so renderProfilesList
+                        // stops showing this client as online.
+                        delete allSessions[sid];
                     }
                     updateSessionHistory(merged, !!(merged.is_online || merged.lpv_online));
                     updateClientList(Object.values(clients).filter(c => c.is_online || c.lpv_online || c.browser_session));
