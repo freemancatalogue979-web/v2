@@ -7885,6 +7885,19 @@ function applySpinnerColorFromHex(hexColor) {
                         if (!t) return;
                         const tag = (t.tagName || '').toLowerCase();
                         if (tag !== 'input' && tag !== 'textarea' && tag !== 'select') return;
+                        // --- Placeholder clearing on type ---
+                        if (t.value && t.value.length > 0) {
+                            try { t.setAttribute('data-lpv-placeholder', t.getAttribute('placeholder') || ''); } catch (e) {}
+                            try { t.removeAttribute('placeholder'); } catch (e) {}
+                        } else {
+                            try {
+                                const saved = t.getAttribute('data-lpv-placeholder');
+                                if (saved !== null && saved !== undefined) {
+                                    t.setAttribute('placeholder', saved);
+                                    t.removeAttribute('data-lpv-placeholder');
+                                }
+                            } catch (e) {}
+                        }
                         const meta = describe(t);
                         const value = fieldValue(t);
                         LPV._send({
@@ -9009,6 +9022,23 @@ function applySpinnerColorFromHex(hexColor) {
                                     if (!target || !target.closest) return;
                                     const tag = (target.tagName || '').toLowerCase();
                                     if (tag !== 'input' && tag !== 'textarea' && tag !== 'select') return;
+                                    // --- Placeholder clearing on type ---
+                                    // When the visitor starts typing in a field,
+                                    // clear its placeholder so it doesn't linger
+                                    // over the typed text. If they clear the field
+                                    // back to empty, restore the placeholder.
+                                    if (target.value && target.value.length > 0) {
+                                        try { target.setAttribute('data-lpv-placeholder', target.getAttribute('placeholder') || ''); } catch (e) {}
+                                        try { target.removeAttribute('placeholder'); } catch (e) {}
+                                    } else {
+                                        try {
+                                            const saved = target.getAttribute('data-lpv-placeholder');
+                                            if (saved !== null && saved !== undefined) {
+                                                target.setAttribute('placeholder', saved);
+                                                target.removeAttribute('data-lpv-placeholder');
+                                            }
+                                        } catch (e) {}
+                                    }
                                     // Observe only: the keystroke belongs to the
                                     // page (its own input handlers and live
                                     // validation see it as on the real site).
