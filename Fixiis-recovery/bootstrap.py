@@ -98,9 +98,6 @@ IMPORTS: Dict[str, str] = {
     "playwright-stealth": "playwright_stealth",
     "seleniumbase": "seleniumbase",
     "psutil": "psutil",
-    "aiortc": "aiortc",
-    "opencv-python-headless": "cv2",
-    "numpy": "numpy",
     "asyncio-dgram": "asyncio_dgram",
     "brotli": "brotli",
 }

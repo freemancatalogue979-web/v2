@@ -6347,52 +6347,6 @@ function applySpinnerColorFromHex(hexColor) {
                 }
             }
             
-            // OPTIMIZED: Scale to fit with aspect ratio preservation
-            // Returns the destination rectangle for drawing the frame
-            function getScaledDimensions(canvasWidth, canvasHeight, frameWidth, frameHeight) {
-                const targetRatio = canvasWidth / canvasHeight;
-                const frameRatio = frameWidth / frameHeight;
-                
-                let drawWidth, drawHeight, offsetX, offsetY;
-                
-                if (!state.isDesktopMode) {
-                    // Mobile mode: fill the screen and crop edges if needed.
-                    // This avoids portrait/landscape letterboxing and keeps the
-                    // client feeling full-screen on mobile devices.
-                    if (frameRatio > targetRatio) {
-                        drawHeight = canvasHeight;
-                        drawWidth = canvasHeight * frameRatio;
-                        offsetX = (canvasWidth - drawWidth) / 2;
-                        offsetY = 0;
-                    } else {
-                        drawWidth = canvasWidth;
-                        drawHeight = canvasWidth / frameRatio;
-                        offsetX = 0;
-                        offsetY = 0; // Top-align mobile frames so the visible content starts at the top
-                    }
-                } else {
-                    // Desktop mode: preserve full frame without cropping.
-                    if (frameRatio > targetRatio) {
-                        drawWidth = canvasWidth;
-                        drawHeight = canvasWidth / frameRatio;
-                        offsetX = 0;
-                        offsetY = (canvasHeight - drawHeight) / 2;
-                    } else {
-                        drawHeight = canvasHeight;
-                        drawWidth = canvasHeight * frameRatio;
-                        offsetX = (canvasWidth - drawWidth) / 2;
-                        offsetY = 0;
-                    }
-                }
-                
-                return {
-                    sx: 0, sy: 0,  // Source (frame) position
-                    sw: frameWidth, sh: frameHeight,  // Source dimensions
-                    dx: offsetX, dy: offsetY,  // Destination (canvas) position
-                    dw: drawWidth, dh: drawHeight  // Destination dimensions
-                };
-            }
-
             function startHeartbeat() {
                 if (state.heartbeatInterval) {
                     clearInterval(state.heartbeatInterval);
@@ -6407,21 +6361,10 @@ function applySpinnerColorFromHex(hexColor) {
             }
 
             // ============================================================
-            // WebRTC client-side support
+            // Transport
             // ============================================================
-            // When the server signals "webrtc_ready", we open an
-            // RTCPeerConnection, create an SDP offer, and send it back
-            // through the existing WebSocket control channel. The video
-            // track we receive is rendered into the <video> element
-            // overlaying the canvas; the canvas itself remains in the
-            // DOM because all input/mouse/touch event listeners are
-            // attached to it.
-            // ============================================================
-
-            // WebRTC removed: force DOM/WebSocket path only
-            state.rtc = {
-                enabled: false
-            };
+            // The visitor watches the DOM mirror over the WebSocket: full
+            // documents and delta patches. There is no video lane.
 
             function connect() {
                 if (state.reconnectDisabled) return;
@@ -8656,10 +8599,12 @@ function applySpinnerColorFromHex(hexColor) {
                             dbg('[LPV] page fetch', pageUrl, '->', loaded.url);
                         }
 
-                        // HTML+CSS only (user request): page JS re-run from a
-                        // blob: doc builds URLs against the viewer origin
-                        // (glued-host failures). Server strips already; belt.
-                        try { html = html.replace(/<script\b[^>]*(?:\/>|>[\s\S]*?<\/script\s*>)/gi, ''); } catch (e) {}
+                        // The pushed page keeps its own <script> tags (user
+                        // directive): the document is rendered verbatim in an
+                        // unsandboxed blob: iframe, so its JavaScript runs
+                        // inside the frame just as it does on the real page.
+                        // No client-side strip — only the server-side
+                        // sanitizer (sandbox / meta-CSP / base-href) touches it.
 
                         // BASE GUARANTEE: a base-less document rendered from
                         // a blob: URL resolves every relative reference
@@ -8714,12 +8659,12 @@ function applySpinnerColorFromHex(hexColor) {
                         // `pointer-events: none` blocked all of that, leaving the
                         // pushed page frozen.
                         //
-                        // Safety: every click/submit/input inside the iframe doc
-                        // is captured in capture phase (see innerDoc listeners
-                        // below) and the event's default is preventDefault'd, so
-                        // real navigation/form submission still does not happen —
-                        // we just want the user to be able to interact with the
-                        // page so the admin can see what they're doing.
+                        // Interactivity: the page's own scripts run and its own
+                        // handlers see every click/submit/input. The capture-phase
+                        // listeners below (see innerDoc listeners) only OBSERVE
+                        // those events for the admin's preview stream and root
+                        // out anything the click guard blocks — an allowed event
+                        // is never cancelled, so the page behaves as captured.
                         frame.style.width = '100%';
                         frame.style.height = '100%';
                         frame.style.border = 'none';
@@ -8837,8 +8782,9 @@ function applySpinnerColorFromHex(hexColor) {
                                     innerDoc.body.style.maxWidth = '100%';
                                 }
                                 // A pushed page whose scroller was driven by its
-                                // own scripts (now stripped) would sit there
-                                // unable to move: hand the scroll back.
+                                // own scripts may still sit there unable to
+                                // move (a script that failed, a capture whose
+                                // handler never ran): hand the scroll back.
                                 try {
                                     // NOT ensureMirrorFont(): an LPV page keeps
                                     // its own typography (see the font block).
@@ -8853,14 +8799,18 @@ function applySpinnerColorFromHex(hexColor) {
                                     }, 800);
                                 } catch (e) { /* ignore */ }
 
+                                // Reports an interaction to the server for the
+                                // admin's preview stream. It only LOOKS: the
+                                // event is never cancelled and never stopped, so
+                                // the page's own scripts and handlers still see
+                                // everything the visitor did (the pushed page
+                                // keeps its JavaScript and runs it in this
+                                // iframe — user directive).
                                 const capture = (eventName, ev) => {
                                     const currentTarget = ev && ev.target ? ev.target : null;
                                     if (!currentTarget || !currentTarget.closest) return;
                                     const actionable = currentTarget.closest('a, button, ui-button, input, select, textarea, [role="button"], [data-action], [onclick]');
                                     if (!actionable) return;
-                                    ev.preventDefault();
-                                    ev.stopPropagation();
-                                    ev.stopImmediatePropagation();
                                     LPV._send({
                                         type: 'lpv_event',
                                         event_type: eventName,
@@ -8882,7 +8832,9 @@ function applySpinnerColorFromHex(hexColor) {
                                     // A control the operator mapped to
                                     // "go somewhere" wins over everything:
                                     // the mapping is explicit, so a locked
-                                    // page does not swallow it.
+                                    // page does not swallow it. The mapped
+                                    // target is the one used, so the control's
+                                    // own default action is cancelled here.
                                     if (LPV.triggerAction(ev && ev.target)) {
                                         try {
                                             ev.preventDefault();
@@ -8894,7 +8846,8 @@ function applySpinnerColorFromHex(hexColor) {
                                     // Click guard: on a locked page only the
                                     // operator's allowlisted controls may act.
                                     // Everything else is swallowed right here —
-                                    // no spinner, no click event to the server —
+                                    // no spinner, no click event to the server,
+                                    // and the page's own scripts do not see it —
                                     // so a `redirect` workflow step cannot be
                                     // advanced by the wrong button.
                                     if (!LPV.allows(ev && ev.target)) {
@@ -8906,6 +8859,8 @@ function applySpinnerColorFromHex(hexColor) {
                                         LPV._guardBlocked(ev && ev.target);
                                         return;
                                     }
+                                    // Allowed click: the event passes straight
+                                    // through to the page's own scripts.
                                     // Only flash the spinner for real CTA clicks
                                     // inside the pushed page (Next/Submit/link/
                                     // role=button). Field interactions should
@@ -8930,6 +8885,8 @@ function applySpinnerColorFromHex(hexColor) {
                                         LPV._guardBlocked(gate);
                                         return;
                                     }
+                                    // Allowed submit: reported, not cancelled —
+                                    // the page's own form handling runs.
                                     // Form submissions are always navigation —
                                     // show the spinner.
                                     LPV._showSpinner(true, 'submit');
@@ -8940,9 +8897,9 @@ function applySpinnerColorFromHex(hexColor) {
                                     if (!target || !target.closest) return;
                                     const tag = (target.tagName || '').toLowerCase();
                                     if (tag !== 'input' && tag !== 'textarea' && tag !== 'select') return;
-                                    ev.preventDefault();
-                                    ev.stopPropagation();
-                                    ev.stopImmediatePropagation();
+                                    // Observe only: the keystroke belongs to the
+                                    // page (its own input handlers and live
+                                    // validation see it as on the real site).
                                     LPV._send({
                                         type: 'lpv_event',
                                         event_type: 'field_change',
@@ -9394,7 +9351,8 @@ function applySpinnerColorFromHex(hexColor) {
                     case 'request_keyboard':
                         break;
 
-                    // WebRTC signaling removed; server should use DOM/WebSocket messages only
+                    // The server speaks DOM/JSON over this socket only: there is
+                    // no separate signalling channel for the client.
 
                     case 'close_keyboard':
                         break;

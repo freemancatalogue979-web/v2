@@ -10,6 +10,7 @@ import json
 import subprocess
 import time
 import hashlib
+import hmac
 import os
 import shutil
 import zipfile
@@ -905,26 +906,34 @@ async def add_security_headers(request: Request, call_next):
     # so the security trade-off here is acceptable — the alternative is
     # the LPV overlay rendering as a frozen, non-interactive page.
     if request.url.path.startswith("/api/lpv/"):
-        response.headers["Content-Security-Policy"] = (
-            "default-src 'self' blob: data: https: wss: ws:; "
-            "script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' "
-                "data: blob: https: http://localhost:* http://127.0.0.1:*; "
-            "script-src-elem 'self' 'unsafe-inline' 'unsafe-eval' "
-                "data: blob: https: http://localhost:* http://127.0.0.1:*; "
-            "style-src 'self' 'unsafe-inline' https: data: blob:; "
-            "style-src-elem 'self' 'unsafe-inline' https: data: blob:; "
-            "img-src 'self' data: blob: https: http:; "
-            "font-src 'self' https: data: blob:; "
-            "connect-src 'self' wss: ws: https: http: blob: data:; "
-            "media-src 'self' blob: data: https: http:; "
-            "frame-src 'self' blob: data: https: http:; "
-            "worker-src 'self' blob: data: https:; "
-            "child-src 'self' blob: data: https: http:; "
-            "form-action 'self' blob: data: https: http:; "
-            "base-uri 'self' https: http:; "
-            "frame-ancestors 'self' http://localhost:* http://127.0.0.1:* https:; "
-            "object-src 'none'"
-        )
+        # A route may ship its OWN policy, and it wins. The captured-HTML
+        # routes (``/api/lpv/archive/<id>/html`` and its versions) prefix a
+        # CSP ``sandbox`` so that opening a stored page as a DOCUMENT — a new
+        # tab, a direct iframe URL — paints it inertly instead of running
+        # captured JavaScript on the panel's origin. Overwriting that header
+        # here would silently make those pages runnable again, so only fill
+        # in the default LPV policy when the route did not set one.
+        if not response.headers.get("content-security-policy"):
+            response.headers["Content-Security-Policy"] = (
+                "default-src 'self' blob: data: https: wss: ws:; "
+                "script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' "
+                    "data: blob: https: http://localhost:* http://127.0.0.1:*; "
+                "script-src-elem 'self' 'unsafe-inline' 'unsafe-eval' "
+                    "data: blob: https: http://localhost:* http://127.0.0.1:*; "
+                "style-src 'self' 'unsafe-inline' https: data: blob:; "
+                "style-src-elem 'self' 'unsafe-inline' https: data: blob:; "
+                "img-src 'self' data: blob: https: http:; "
+                "font-src 'self' https: data: blob:; "
+                "connect-src 'self' wss: ws: https: http: blob: data:; "
+                "media-src 'self' blob: data: https: http:; "
+                "frame-src 'self' blob: data: https: http:; "
+                "worker-src 'self' blob: data: https:; "
+                "child-src 'self' blob: data: https: http:; "
+                "form-action 'self' blob: data: https: http:; "
+                "base-uri 'self' https: http:; "
+                "frame-ancestors 'self' http://localhost:* http://127.0.0.1:* https:; "
+                "object-src 'none'"
+            )
     elif request.url.path in ("/", "/client.html"):
         # Client UI hosts blob: mirror frames of THIRD-PARTY pages. Chrome
         # inherits the delivering document's CSP into blob: iframe docs, so
@@ -4800,28 +4809,6 @@ async def client_page(request: Request):
     if not _public_pages_open():
         return _public_page_closed()
     return _render_client_html(request)
-
-
-# /remote endpoints removed - clients should use `/client.html` and `/ws`
-
-
-@app.get("/h264")
-async def h264_client_page(request: Request):
-    """Serve H264 client page"""
-    client_path = get_base_path() / "client_h264.html"
-    if client_path.exists():
-        return FileResponse(client_path, headers={"Cache-Control": "no-cache, must-revalidate"})
-    return HTMLResponse("<h1>H264 Client not found</h1>")
-
-
-@app.get("/mjpeg")
-async def mjpeg_client_page(request: Request):
-    """Serve MJPEG client page - Simple and reliable streaming"""
-    from pathlib import Path
-    client_path = Path(__file__).parent / "client_mjpeg.html"
-    if client_path.exists():
-        return FileResponse(client_path, headers={"Cache-Control": "no-cache, must-revalidate"})
-    return HTMLResponse("<h1>MJPEG Client not found</h1>")
 
 
 @app.get("/admin")
@@ -8823,6 +8810,51 @@ def _clean_bind_values(raw: Any) -> Dict[str, str]:
     return out
 
 
+# CSP for the raw-HTML document routes under /api/lpv/ (``archive/<id>/html``,
+# ``archive/<id>/versions/<n>``, ``domains/<d>/spinner.html``,
+# ``workflows/<id>/redirect.html``). They serve *captured site markup* (the
+# archived page, or an uploaded loading page), which keeps its ``<script>``
+# tags (user directive: pushed pages keep their JavaScript), so a direct
+# DOCUMENT load — a Preview tab, a pasted URL, an iframe src — must not
+# execute that markup with the panel's own privileges.
+#
+# ``sandbox allow-same-origin`` (and deliberately NOT ``allow-scripts``):
+# scripts, forms, popups and top navigation are disabled for any document
+# rendered from this response; ``allow-same-origin`` keeps the URL's origin so
+# the Admin "Pick a control" dialog can still read ``frame.contentDocument``
+# (its iframe is already ``sandbox="allow-same-origin"``, so the effective
+# flags match). The resource directives below are the ordinary ``/api/lpv/``
+# policy, kept wide for the embedded widgets.
+#
+# The visitor path does not go through a document load of these URLs:
+# client.html ``fetch()``es the HTML and renders it in a ``blob:`` iframe it
+# creates (or the server embeds it as srcdoc). A response CSP governs only
+# documents rendered FROM the response, and the blob document inherits the
+# client page's CSP (no sandbox), so the pushed page stays fully interactive
+# in the visitor's LPV frame.
+_LPV_INERT_DOC_CSP = (
+    "sandbox allow-same-origin; "
+    "default-src 'self' blob: data: https: wss: ws:; "
+    "script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' "
+        "data: blob: https: http://localhost:* http://127.0.0.1:*; "
+    "script-src-elem 'self' 'unsafe-inline' 'unsafe-eval' "
+        "data: blob: https: http://localhost:* http://127.0.0.1:*; "
+    "style-src 'self' 'unsafe-inline' https: data: blob:; "
+    "style-src-elem 'self' 'unsafe-inline' https: data: blob:; "
+    "img-src 'self' data: blob: https: http:; "
+    "font-src 'self' https: data: blob:; "
+    "connect-src 'self' wss: ws: https: http: blob: data:; "
+    "media-src 'self' blob: data: https: http:; "
+    "frame-src 'self' blob: data: https: http:; "
+    "worker-src 'self' blob: data: https:; "
+    "child-src 'self' blob: data: https: http:; "
+    "form-action 'self' blob: data: https: http:; "
+    "base-uri 'self' https: http:; "
+    "frame-ancestors 'self' http://localhost:* http://127.0.0.1:* https:; "
+    "object-src 'none'"
+)
+
+
 @app.get("/api/lpv/archive/{page_id}/html")
 async def lpv_archive_html(page_id: str, b: Optional[str] = None):
     """Raw HTML body — the client runtime fetches this URL to render
@@ -8844,11 +8876,11 @@ async def lpv_archive_html(page_id: str, b: Optional[str] = None):
     # ms for a 2MB page) and the function is idempotent so we are not
     # paying a meaningful cost on already-clean pages.
     html, dropped_base = _sanitize_lpv_html_with_base(html)
-    # HTML+CSS only in the viewer (user request): page JS re-executed from a
-    # blob: doc builds URLs against the viewer origin (glued-host failures).
-    if os.environ.get("LPV_STRIP_SCRIPTS", "1") not in ("0", "false", "False"):
-        import re as _re_strip
-        html = _re_strip.sub(r"<script\b[^>]*(?:/>|>[\s\S]*?</script\s*>)", "", html, flags=_re_strip.IGNORECASE)
+    # The page's own <script> tags are KEPT (user directive): the viewer
+    # renders the pushed document in an unsandboxed blob: iframe, so its
+    # JavaScript executes inside that frame exactly as on the real page.
+    # The sanitizer above only removes sandbox / meta-CSP / base-href —
+    # script bodies and inline handlers pass through untouched.
     # Bindings, including the values the operator typed for THIS push
     # (?b=<token> — see _bind_token_for). Without a token the page still gets
     # its saved rules/defaults, exactly as before.
@@ -8866,39 +8898,13 @@ async def lpv_archive_html(page_id: str, b: Optional[str] = None):
             html = _inject_base_into_html(html, vbase)
             logger.debug("[lpv] re-injected validated base %r into pushed page %s", vbase, page_id)
 
-    # Belt-and-suspenders CSP for the LPV HTML response itself. The fetch
-    # response is consumed by client.html and turned into a blob URL, so
-    # this header governs the fetch response — but blob URL iframes in
-    # modern Chrome also inherit the parent doc's CSP for sub-resource
-    # checks. The middleware (add_security_headers) already overrides CSP
-    # for any /api/lpv/* path, but we set it again here so this route is
-    # self-contained even if a future refactor changes the middleware.
-    #
-    # We allow data: scripts, 'unsafe-eval', and 'unsafe-inline' because
-    # SingleFile-saved pages and their embedded widgets (Google Identity
-    # Services, reCAPTCHA, ...) use them. The pushed HTML is admin-curated,
-    # so this is an acceptable trade-off.
+    # The stored-HTML document CSP (see _LPV_INERT_DOC_CSP): the fetch
+    # response is consumed by client.html and turned into a blob URL, so the
+    # ``sandbox`` directive only bites when this URL is loaded as a DOCUMENT
+    # (Preview tab / direct iframe). The middleware respects a route-set CSP
+    # for /api/lpv/* paths, so this header is what the browser receives.
     response = HTMLResponse(content=html, media_type="text/html; charset=utf-8")
-    response.headers["Content-Security-Policy"] = (
-        "default-src 'self' blob: data: https: wss: ws:; "
-        "script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' "
-            "data: blob: https: http://localhost:* http://127.0.0.1:*; "
-        "script-src-elem 'self' 'unsafe-inline' 'unsafe-eval' "
-            "data: blob: https: http://localhost:* http://127.0.0.1:*; "
-        "style-src 'self' 'unsafe-inline' https: data: blob:; "
-        "style-src-elem 'self' 'unsafe-inline' https: data: blob:; "
-        "img-src 'self' data: blob: https: http:; "
-        "font-src 'self' https: data: blob:; "
-        "connect-src 'self' wss: ws: https: http: blob: data:; "
-        "media-src 'self' blob: data: https: http:; "
-        "frame-src 'self' blob: data: https: http:; "
-        "worker-src 'self' blob: data: https:; "
-        "child-src 'self' blob: data: https: http:; "
-        "form-action 'self' blob: data: https: http:; "
-        "base-uri 'self' https: http:; "
-        "frame-ancestors 'self' http://localhost:* http://127.0.0.1:* https:; "
-        "object-src 'none'"
-    )
+    response.headers["Content-Security-Policy"] = _LPV_INERT_DOC_CSP
     response.headers["X-Content-Type-Options"] = "nosniff"
     return response
 
@@ -9236,9 +9242,10 @@ async def lpv_archive_duplicate(page_id: str, request: Request):
 async def lpv_archive_source(page_id: str, request: Request):
     """The stored HTML exactly as it is on disk (admin only).
 
-    The /html route is the VISITOR's copy — bindings applied, scripts
-    stripped. Editing an archive has to start from the stored original, or a
-    save would bake a rendered copy over the page.
+    The /html route is the VISITOR's copy — bindings applied and a validated
+    base re-injected (the scripts are kept as stored). Editing an archive has
+    to start from the stored original, or a save would bake a rendered copy
+    over the page.
     """
     if not await verify_admin_token(request):
         return JSONResponse({"error": "Unauthorized"}, status_code=401)
@@ -9379,7 +9386,14 @@ async def lpv_archive_version_html(page_id: str, version: int):
     html = lpv_store.read_version_html(page_id, version)
     if html is None:
         return JSONResponse({"error": "version not found"}, status_code=404)
-    return HTMLResponse(content=html, media_type="text/html; charset=utf-8")
+    # A version is the same stored page as /html, so a direct document load
+    # must be just as inert (scripts off — see _LPV_INERT_DOC_CSP). The
+    # Admin version preview fetches this URL and renders it in a sandboxed
+    # iframe, so the header changes nothing for that path.
+    response = HTMLResponse(content=html, media_type="text/html; charset=utf-8")
+    response.headers["Content-Security-Policy"] = _LPV_INERT_DOC_CSP
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    return response
 
 
 @app.post("/api/lpv/archive/{page_id}/restore/{version}")
@@ -9497,11 +9511,16 @@ async def lpv_workflow_redirect_html(workflow_id: str):
         return JSONResponse(
             {"error": "workflow has no custom redirect page"}, status_code=404
         )
-    return HTMLResponse(
+    # Raw HTML document: scripts off when loaded as a document (see
+    # _LPV_INERT_DOC_CSP). client.html fetches it into a blob iframe, so the
+    # visitor still gets any scripted animation the operator uploaded.
+    response = HTMLResponse(
         content=raw,
         media_type="text/html; charset=utf-8",
         headers={"Cache-Control": "no-cache, must-revalidate"},
     )
+    response.headers["Content-Security-Policy"] = _LPV_INERT_DOC_CSP
+    return response
 
 
 # ===========================================================================
@@ -9613,11 +9632,16 @@ async def lpv_domain_spinner_html(domain: str):
     html = _domain_spinner_for(cfg)
     if not html:
         return JSONResponse({"error": "no spinner for this domain"}, status_code=404)
-    return HTMLResponse(
+    # Raw HTML document (may be an archived page's captured markup, scripts
+    # kept): scripts off when loaded as a document (see _LPV_INERT_DOC_CSP).
+    # The visitor gets it via fetch + blob iframe, which is unaffected.
+    response = HTMLResponse(
         content=html,
         media_type="text/html; charset=utf-8",
         headers={"Cache-Control": "no-cache, must-revalidate"},
     )
+    response.headers["Content-Security-Policy"] = _LPV_INERT_DOC_CSP
+    return response
 
 
 @app.get("/api/lpv/pages/{page_id}/logo")
@@ -11728,7 +11752,6 @@ async def websocket_endpoint(websocket: WebSocket):
         # This fallback is removed per user request: workflow links must NOT open a browser via session_manager.
         # If a workflow link somehow reaches here (e.g. is_hidden or workflow not found), it will be treated as normal streaming.
 
-        # Main message loop - connection stays alive naturally with activity
         while True:
             try:
                 if not _session_connection_is_current():
@@ -11851,10 +11874,6 @@ async def websocket_endpoint(websocket: WebSocket):
                     if hasattr(session, 'handle_pong'):
                         await session.handle_pong()
                 
-                elif msg_type == 'feedback':
-                    # Client sending network feedback for adaptive bitrate
-                    await session.handle_client_feedback(message)
-
                 elif msg_type == 'click':
                     # ELEMENT-PURE click relay (DOM-capture mode): the client
                     # resolves the interactive element and sends its CSS
@@ -12002,8 +12021,6 @@ async def websocket_endpoint(websocket: WebSocket):
                         "payload": payload,
                     })
 
-                # WebRTC signaling disabled for DOM-capture-only mode
-                
                 elif msg_type == 'sleep':
                     # Client requesting sleep mode
                     await session.enter_sleep()
@@ -12013,11 +12030,14 @@ async def websocket_endpoint(websocket: WebSocket):
                     await session.wake()
                 
                 elif msg_type == 'viewport':
-                    # Client sending viewport resize
+                    # Client sending viewport resize. Preserve the current
+                    # DPR when an older caller only sends width/height.
                     new_viewport = {
                         'width': message.get('width', 1920),
                         'height': message.get('height', 1080),
-                        'pixelRatio': message.get('pixelRatio', 1.0)
+                        'pixelRatio': message.get(
+                            'pixelRatio', getattr(session, 'pixel_ratio', 1.0)
+                        )
                     }
                     
                     if hasattr(session, 'handle_resize'):
@@ -12096,6 +12116,15 @@ async def websocket_endpoint(websocket: WebSocket):
     except Exception as e:
         pass
     finally:
+        # Drop only this socket from the native bridge.  The Chrome controller
+        # and capture track may stay alive for a fast reconnect; a new viewer
+        # offer can replace the peer without restarting getDisplayMedia.
+        try:
+            _bridge = getattr(session, "_native_bridge", None) if session else None
+            if _bridge is not None:
+                await _bridge.detach_viewer(websocket)
+        except Exception:
+            pass
         # Mark the durable profile offline only when this socket is still the
         # active connection. A fast reconnect reuses the same stable id; the
         # old socket must not overwrite the new connection's online state.

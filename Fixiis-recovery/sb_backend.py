@@ -55,6 +55,8 @@ except Exception:  # pragma: no cover - config is always importable in app runs
     def _stream_dpr() -> float:
         return 2.0
 
+        return 3 if is_mobile else 2
+
 # SeleniumBase sessions deliberately get private Xvfb processes.  The async
 # lock prevents two handles in this process from selecting the same display;
 # the thread lock protects the short-lived DISPLAY environment override while
@@ -595,12 +597,24 @@ class _Mouse:
 
     async def move(self, x: float, y: float) -> None:
         self._x, self._y = float(x), float(y)
-        if await self._native("move"):
-            return
-        await _safe_input_send(self._page._session, "Input.dispatchMouseEvent", {
+        params = {
             "type": "mouseMoved", "x": self._x, "y": self._y,
             "button": "none", "buttons": self._buttons, "pointerType": "mouse",
-        })
+        }
+        if self._buttons:
+            # A drag must stay on the trusted pointer path so sites that
+            # gate on pointer capture keep seeing one continuous gesture.
+            if await self._native("move"):
+                return
+            await _safe_input_send(self._page._session, "Input.dispatchMouseEvent", params)
+            return
+        # Plain hover is the highest-volume input event.  It does not need
+        # trusted activation, and sending it through ChromeDriver's W3C
+        # endpoint serialises every sample behind several HTTP round-trips.
+        # CDP is already attached to this exact page target.
+        if await _safe_input_send(self._page._session, "Input.dispatchMouseEvent", params):
+            return
+        await self._native("move")
 
     async def down(self, button: str = "left", click_count: int = 1) -> None:
         bit = self._BUTTON_BITS.get(button, 1)
@@ -628,14 +642,16 @@ class _Mouse:
         self._buttons &= ~bit
 
     async def click(self, x: float, y: float, button: str = "left", delay: float = 0) -> None:
-        """Dispatch one complete pointer click via direct CDP input pipeline."""
+        """Dispatch one complete pointer click (prefers trusted W3C pointer click)."""
         self._x, self._y = float(x), float(y)
+        if not delay and await self._native("click", button=button):
+            return
         bit = self._BUTTON_BITS.get(button, 1)
-        await self._page._session.send("Input.dispatchMouseEvent", {
+        await _safe_input_send(self._page._session, "Input.dispatchMouseEvent", {
             "type": "mouseMoved", "x": self._x, "y": self._y,
             "button": "none", "buttons": self._buttons, "pointerType": "mouse",
         })
-        await self._page._session.send("Input.dispatchMouseEvent", {
+        await _safe_input_send(self._page._session, "Input.dispatchMouseEvent", {
             "type": "mousePressed", "x": self._x, "y": self._y,
             "button": button, "buttons": self._buttons | bit,
             "clickCount": 1, "pointerType": "mouse",
@@ -645,16 +661,12 @@ class _Mouse:
             if delay:
                 await asyncio.sleep(delay / 1000.0)
         finally:
-            await self._page._session.send("Input.dispatchMouseEvent", {
+            await _safe_input_send(self._page._session, "Input.dispatchMouseEvent", {
                 "type": "mouseReleased", "x": self._x, "y": self._y,
                 "button": button, "buttons": self._buttons & ~bit,
                 "clickCount": 1, "pointerType": "mouse",
             })
             self._buttons &= ~bit
-        try:
-            await self._native("click", button=button)
-        except Exception:
-            pass
 
     async def wheel(self, delta_x: float, delta_y: float) -> None:
         if await self._native("wheel", delta_x=delta_x, delta_y=delta_y):
@@ -780,6 +792,12 @@ class SBPage:
     def _mark_closed(self) -> None:
         if not self._closed:
             self._closed = True
+            try:
+                handle = self._ctx._handle
+                if handle is not None:
+                    handle.invalidate_target(self._target_id)
+            except Exception:
+                pass
             for cb in list(self._listeners.get("close", ())):
                 try:
                     cb(self)
@@ -1301,12 +1319,25 @@ class SBPage:
                 pass
 
     async def set_viewport_size(self, size: Dict[str, Any]) -> None:
+        w = max(1, int(size.get("width", 1280)))
+        h = max(1, int(size.get("height", 720)))
+        launch_scale = getattr(self._ctx, "_scale", None)
+        dsf = size.get("deviceScaleFactor")
+        if dsf is None:
+            dsf = launch_scale if launch_scale else (self._ctx._pixel_ratio or _stream_dpr())
+        sw = max(w, int(size.get("screenWidth") or size.get("device_screen_width") or w))
+        sh = max(h, int(size.get("screenHeight") or size.get("device_screen_height") or h))
+        orientation = "portraitPrimary" if (self._mobile and h >= w) else (
+            "landscapePrimary" if w >= h else "portraitPrimary"
+        )
         await self._session.send("Emulation.setDeviceMetricsOverride", {
-            "width": int(size.get("width", 1280)),
-            "height": int(size.get("height", 720)),
-            "deviceScaleFactor": float(size.get(
-                "deviceScaleFactor", self._ctx._pixel_ratio or _stream_dpr())),
+            "width": w,
+            "height": h,
+            "deviceScaleFactor": float(dsf),
             "mobile": bool(self._mobile),
+            "screenWidth": sw,
+            "screenHeight": sh,
+            "screenOrientation": {"angle": 0, "type": orientation},
         })
 
     async def bring_to_front(self) -> None:
@@ -1458,6 +1489,7 @@ class SBContext:
         self._creating_page_requests = 0
         self._mobile = mobile
         self._pixel_ratio = pixel_ratio
+        self._scale = getattr(browser._handle, "scale", None)
         self._listeners: Dict[str, List[Callable]] = {}
 
     @property
@@ -1483,18 +1515,41 @@ class SBContext:
         # adopted tab stays invisible — navigation then succeeds on paper
         # while the visible window never changes ("only opens google.com").
         self._creating_page_requests += 1
+        page = None
+        tid = None
         try:
             res = await self._browser._client.send("Target.createTarget", {"url": "about:blank"})
-        finally:
-            self._creating_page_requests = max(0, self._creating_page_requests - 1)
-        tid = (res or {}).get("targetId")
-        if not tid:
-            raise RuntimeError("SB Target.createTarget returned no targetId")
-        self._attaching_page_ids.add(tid)
-        try:
+            tid = (res or {}).get("targetId")
+            if not tid:
+                raise RuntimeError("SB Target.createTarget returned no targetId")
+            # Keep the request guard up until our explicit attach completes.
+            # Target.targetCreated can arrive just after createTarget's
+            # response; letting the lifecycle listener attach the same target
+            # creates two SBPage objects for one renderer.  The old session
+            # page then sees the duplicate, "switches" to it and closes the
+            # old page — which is the same target — leaving input aimed at a
+            # dead window id.
+            self._attaching_page_ids.add(tid)
             page = await self._browser._attach_page(tid, self)
         finally:
-            self._attaching_page_ids.discard(tid)
+            if tid:
+                self._attaching_page_ids.discard(tid)
+            self._creating_page_requests = max(0, self._creating_page_requests - 1)
+        if page is None:
+            raise RuntimeError("SB target attach returned no page")
+        # Refresh the startup-tab list right before it is closed: the
+        # enumeration at launch time is deliberately short (it must not
+        # sit on the visitor's critical path), so a profile-restored
+        # tab that appears later would otherwise stay in the foreground.
+        try:
+            res = await self._browser._client.send("Target.getTargets", timeout=5)
+            for t in (res or {}).get("targetInfos") or []:
+                if t.get("type") == "page" and not info_is_devtools(t.get("url")):
+                    tid0 = t.get("targetId")
+                    if tid0 and tid0 != tid and tid0 not in self._startup_page_ids:
+                        self._startup_page_ids.append(tid0)
+        except Exception:
+            pass
         if self._startup_page_ids:
             # Our target exists now — close the pre-existing page targets and
             # bring ours to the foreground.  Best-effort: never fatal.
@@ -1729,6 +1784,7 @@ class SBHandle:
         self.proxy_url = proxy_url
         self.mobile = mobile
         self.pixel_ratio = pixel_ratio
+        self.scale: float = float(_stream_dpr())
         self.headless = headless
         self.extra_args = extra_args or []
         self.driver: Any = None
@@ -1745,7 +1801,57 @@ class SBHandle:
         # action on the same worker that created the Driver; using a second
         # executor worker can make an otherwise valid action target a stale
         # WebDriver session or the wrong tab.
+        # Native WebDriver input is reliable but expensive: every W3C action
+        # otherwise asks ChromeDriver for its window list and current window.
+        # Cache the target that was just validated, and back off quickly when
+        # Chrome says that target no longer exists.  A stale/destroyed tab must
+        # never put hundreds of failing ChromeDriver round-trips in front of
+        # the CDP input fallback.
         self._target_window_handles: Dict[str, str] = {}
+        self._current_native_target_id: Optional[str] = None
+        self._native_target_validated_at: float = 0.0
+        self._native_target_retry_after: Dict[str, float] = {}
+        # Target ids are never reused by Chrome.  Once Target.targetDestroyed
+        # arrives, native W3C input for that id is dead for the life of this
+        # browser; do not rediscover that fact once per pointer sample.
+        self._dead_native_targets: set = set()
+
+    def invalidate_target(self, target_id: Optional[str]) -> None:
+        """Forget cached native-window state for a CDP target.
+
+        This is also used for transient events such as a renderer crash, so it
+        deliberately does *not* mark the target permanently dead.
+        """
+        if not target_id:
+            return
+        handles = getattr(self, "_target_window_handles", None)
+        if handles is not None:
+            handles.pop(target_id, None)
+        retry_after = getattr(self, "_native_target_retry_after", None)
+        if retry_after is not None:
+            retry_after.pop(target_id, None)
+        if getattr(self, "_current_native_target_id", None) == target_id:
+            self._current_native_target_id = None
+            self._native_target_validated_at = 0.0
+
+    def retire_target(self, target_id: Optional[str]) -> None:
+        """Permanently reject native input for a destroyed target.
+
+        A Windows session can keep a closed SBPage in its page map when a
+        target disappears between lifecycle events.  Cached retry deadlines
+        made that mistake recur every second; a tombstone makes each later
+        W3C attempt an O(1) no-op while leaving the CDP fallback available.
+        """
+        if not target_id:
+            return
+        self.invalidate_target(target_id)
+        dead = getattr(self, "_dead_native_targets", None)
+        if dead is None:
+            dead = self._dead_native_targets = set()
+        dead.add(target_id)
+        retry_after = getattr(self, "_native_target_retry_after", None)
+        if retry_after is not None:
+            retry_after[target_id] = float("inf")
 
     # ---- sync side (runs inside the executor thread) ----
 
@@ -1761,16 +1867,24 @@ class SBHandle:
         # that flag for its own channel and conflicts break UC's attach.
         # Chrome's actual port is read from DevToolsActivePort in the profile
         # (deterministic), with probed fallbacks.
-        _scale = _stream_dpr()
+        # Chrome's compositor surface scale is fixed at launch.  Match the
+        # client's own DPR (fractional Windows display scaling included) while
+        # the layout viewport stays in CSS pixels.
+        _scale = (float(self.scale) if getattr(self, "scale", 0)
+                  else float(_stream_dpr()))
         args = [
             "--remote-allow-origins=*",
             # Same scale the emulation below uses: a browser forced to 1x
-            # while the page is told 2x renders a 1x surface and every frame
-            # comes out soft again.
+            # while the page is told Nx renders a 1x screencast surface.
             "--force-device-scale-factor=" + ("%g" % _scale),
+            "--disable-background-timer-throttling",
+            "--disable-backgrounding-occluded-windows",
+            "--disable-renderer-backgrounding",
             "--password-store=basic",
             "--enable-features=PasswordManager,CredentialManager",
         ]
+        if self.mobile:
+            args.append("--hide-scrollbars")
         if sys.platform.startswith("linux"):
             args.append("--disable-dev-shm-usage")
             if _should_disable_sandbox():
@@ -1781,14 +1895,22 @@ class SBHandle:
         proxy = (self.proxy_url or "").strip() or None
         if proxy and "://" in proxy:
             proxy = proxy.split("://", 1)[1]   # SB wants host:port / user:pass@host:port
+        # ``window_size`` is the OUTER window. Add browser chrome so the
+        # inner layout viewport remains exactly the client's CSS size (the
+        # same compensation the direct/Playwright launch paths apply).
+        _outer_w = max(320, int(self.viewport.get("width", 1280)))
+        _outer_h = max(480, int(self.viewport.get("height", 720)))
+        if not self.headless:
+            try:
+                from browser_manager import WINDOW_CHROME_HEIGHT as _chrome_h
+            except Exception:
+                _chrome_h = 157
+            _outer_h += int(_chrome_h)
         kwargs: Dict[str, Any] = {
             "uc": True,
             "headless": bool(self.headless),
             "chromium_arg": ",".join(args),
-            "window_size": "%d,%d" % (
-                max(500, int(self.viewport.get("width", 1280))),
-                max(500, int(self.viewport.get("height", 720))),
-            ),
+            "window_size": "%d,%d" % (_outer_w, _outer_h),
         }
         if _should_disable_sandbox():
             kwargs["no_sandbox"] = True
@@ -1894,12 +2016,44 @@ class SBHandle:
         drv = self.driver
         if drv is None:
             return False
+        now = time.monotonic()
+        dead = getattr(self, "_dead_native_targets", None)
+        if dead is None:
+            dead = self._dead_native_targets = set()
+        if target_id in dead:
+            return False
+        if not hasattr(self, "_target_window_handles"):
+            self._target_window_handles = {}
+        retry_map = getattr(self, "_native_target_retry_after", None)
+        if retry_map is None:
+            retry_map = self._native_target_retry_after = {}
+        retry_after = retry_map.get(target_id, 0.0)
+        if retry_after > now:
+            return False
+        if retry_after:
+            retry_map.pop(target_id, None)
+
+        # Hot path: a pointer move must not perform two ChromeDriver HTTP
+        # round-trips just to rediscover the tab that was used for the previous
+        # move.  The short lease is long enough to cover a gesture; a failure
+        # in the action below clears it immediately.
+        if (target_id == getattr(self, "_current_native_target_id", None)
+                and self._target_window_handles.get(target_id)
+                and (now - getattr(self, "_native_target_validated_at", 0.0)) < 0.75):
+            return True
+
         try:
             handles = list(drv.window_handles or [])
         except Exception as exc:
-            logger.warning("[SB][W3C-INPUT] cannot read window handles: %s", exc)
+            self._native_target_retry_after[target_id] = now + 0.5
+            throttled(
+                logger, "sb-w3c-handles-" + str(target_id),
+                "[SB][W3C-INPUT] cannot read window handles: %s", exc,
+                every=5.0,
+            )
             return False
         if not handles:
+            self._native_target_retry_after[target_id] = now + 0.5
             return False
 
         known = self._target_window_handles.get(target_id)
@@ -1918,9 +2072,11 @@ class SBHandle:
         if chosen is None and len(handles) == 1:
             chosen = handles[0]
         if chosen is None:
-            logger.warning(
+            self._native_target_retry_after[target_id] = now + 0.5
+            throttled(
+                logger, "sb-w3c-unmapped-" + str(target_id),
                 "[SB][W3C-INPUT] target %s is not represented by driver handles %s",
-                target_id, handles,
+                target_id, handles, every=5.0,
             )
             return False
         try:
@@ -1928,9 +2084,41 @@ class SBHandle:
             if current != chosen:
                 drv.switch_to.window(chosen)
             self._target_window_handles[target_id] = chosen
+            self._current_native_target_id = target_id
+            self._native_target_validated_at = now
+            self._native_target_retry_after.pop(target_id, None)
             return True
         except Exception as exc:
-            logger.warning("[SB][W3C-INPUT] switch to target %s failed: %s", target_id, exc)
+            self._target_window_handles.pop(target_id, None)
+            if self._current_native_target_id == target_id:
+                self._current_native_target_id = None
+                self._native_target_validated_at = 0.0
+            # ``no such window: target window already closed`` is permanent
+            # for this target id.  Do not pay (and log) the same failed
+            # ChromeDriver switch for every pointer sample.
+            raw_message = str(exc)
+            message = raw_message.lower()
+            closed = ("target window already closed" in message
+                      or "web view not found" in message)
+            if closed:
+                self.retire_target(target_id)
+                # Expected lifecycle race, not a stacktrace-worthy warning.
+                # Keep one short line per target and, crucially, never write
+                # ChromeDriver's multi-kilobyte unresolved backtrace again on
+                # the input hot path.
+                throttled(
+                    logger, "sb-w3c-switch-" + str(target_id),
+                    "[SB][W3C-INPUT] target %s is closed; native input "
+                    "disabled for that tab", target_id, every=30.0,
+                )
+            else:
+                self._native_target_retry_after[target_id] = now + 5.0
+                detail = raw_message.splitlines()[0].strip() if raw_message else "unknown error"
+                throttled(
+                    logger, "sb-w3c-switch-" + str(target_id),
+                    "[SB][W3C-INPUT] switch to target %s failed: %s",
+                    target_id, detail, every=30.0,
+                )
             return False
 
     @staticmethod
@@ -1985,14 +2173,24 @@ class SBHandle:
             # SeleniumBase versions that do not expose execute publicly.
             executor = getattr(drv, "execute", None)
             if executor is not None:
-                return self._action_ok(executor("actions", payload))
-            cmd = getattr(drv, "command_executor", None)
-            raw = getattr(cmd, "execute", None) if cmd is not None else None
-            if raw is None:
-                return False
-            return self._action_ok(raw("actions", payload))
+                ok = self._action_ok(executor("actions", payload))
+            else:
+                cmd = getattr(drv, "command_executor", None)
+                raw = getattr(cmd, "execute", None) if cmd is not None else None
+                if raw is None:
+                    self._native_target_validated_at = 0.0
+                    return False
+                ok = self._action_ok(raw("actions", payload))
+            if not ok:
+                self._native_target_validated_at = 0.0
+            return ok
         except Exception as exc:
-            logger.warning("[SB][W3C-INPUT] actions command failed: %s", exc)
+            self._native_target_validated_at = 0.0
+            throttled(
+                logger, "sb-w3c-actions",
+                "[SB][W3C-INPUT] actions command failed: %s", exc,
+                every=5.0,
+            )
             return False
 
     def _native_pointer_action_sync(self, target_id: str, action: str,
@@ -2049,7 +2247,11 @@ class SBHandle:
             active.send_keys(text)
             return True
         except Exception as exc:
-            logger.warning("[SB][W3C-INPUT] active element text failed: %s", exc)
+            throttled(
+                logger, "sb-w3c-active-text",
+                "[SB][W3C-INPUT] active element text failed: %s", exc,
+                every=5.0,
+            )
             return False
 
     def _native_focus_selector_sync(self, target_id: str, selector: str) -> bool:
@@ -2142,7 +2344,11 @@ class SBHandle:
                 self._ex, self._native_pointer_action_sync, target_id, action,
                 float(x), float(y), button, float(delta_x), float(delta_y)), 10)
         except Exception as exc:
-            logger.warning("[SB][W3C-INPUT] native pointer wrapper failed: %s", exc)
+            throttled(
+                logger, "sb-w3c-pointer-wrapper",
+                "[SB][W3C-INPUT] native pointer wrapper failed: %s", exc,
+                every=5.0,
+            )
             return False
 
     async def native_key_action(self, target_id: str, action: str, key: str) -> bool:
@@ -2153,7 +2359,11 @@ class SBHandle:
             return await asyncio.wait_for(loop.run_in_executor(
                 self._ex, self._native_key_action_sync, target_id, action, key), 10)
         except Exception as exc:
-            logger.warning("[SB][W3C-INPUT] native key wrapper failed: %s", exc)
+            throttled(
+                logger, "sb-w3c-key-wrapper",
+                "[SB][W3C-INPUT] native key wrapper failed: %s", exc,
+                every=5.0,
+            )
             return False
 
     async def native_insert_text(self, target_id: str, text: str) -> bool:
@@ -2164,7 +2374,11 @@ class SBHandle:
             return await asyncio.wait_for(loop.run_in_executor(
                 self._ex, self._native_insert_text_sync, target_id, text), 10)
         except Exception as exc:
-            logger.warning("[SB][W3C-INPUT] native text wrapper failed: %s", exc)
+            throttled(
+                logger, "sb-w3c-text-wrapper",
+                "[SB][W3C-INPUT] native text wrapper failed: %s", exc,
+                every=5.0,
+            )
             return False
 
     async def native_focus_selector(self, target_id: str, selector: str) -> bool:
@@ -2175,7 +2389,11 @@ class SBHandle:
             return await asyncio.wait_for(loop.run_in_executor(
                 self._ex, self._native_focus_selector_sync, target_id, selector), 10)
         except Exception as exc:
-            logger.warning("[SB][W3C-INPUT] native focus wrapper failed: %s", exc)
+            throttled(
+                logger, "sb-w3c-focus-wrapper",
+                "[SB][W3C-INPUT] native focus wrapper failed: %s", exc,
+                every=5.0,
+            )
             return False
 
     async def native_click_selector(self, target_id: str, selector: str) -> bool:
@@ -2186,7 +2404,11 @@ class SBHandle:
             return await asyncio.wait_for(loop.run_in_executor(
                 self._ex, self._native_click_selector_sync, target_id, selector), 10)
         except Exception as exc:
-            logger.warning("[SB][W3C-CLICK] native click wrapper failed: %s", exc)
+            throttled(
+                logger, "sb-w3c-click-wrapper",
+                "[SB][W3C-CLICK] native click wrapper failed: %s", exc,
+                every=5.0,
+            )
             return False
 
     def _quit_sync(self) -> None:
@@ -2380,6 +2602,24 @@ class SBHandle:
 # Launch factories
 # ---------------------------------------------------------------------------
 
+def _display_in_use(display: str) -> bool:
+    """True when an X server is really listening on that display.
+
+    A leftover lock file or socket from a killed Xvfb is not a display:
+    treating those as busy burned one display number per hard kill and
+    eventually exhausted the whole range, so the browser could not
+    start at all.
+    """
+    try:
+        from browser_manager import display_is_alive
+    except Exception:
+        return False
+    try:
+        return bool(display_is_alive(display))
+    except Exception:
+        return False
+
+
 async def _ensure_sb_xvfb(handle: "SBHandle") -> Optional[str]:
     """Create one private headed Xvfb display for one SB browser.
 
@@ -2423,9 +2663,9 @@ async def _ensure_sb_xvfb(handle: "SBHandle") -> Optional[str]:
         # Use a broad range and verify the child rather than trusting only the
         # lock-file probe, which is subject to races.
         for display_num in range(99, 200):
-            lock_path = f"/tmp/.X{display_num}-lock"
-            socket_path = f"/tmp/.X11-unix/X{display_num}"
-            if os.path.exists(lock_path) or os.path.exists(socket_path):
+            # Only a display with a LIVE X server is taken; a leftover
+            # lock file or socket from a killed Xvfb is free again.
+            if _display_in_use(f":{display_num}"):
                 continue
 
             proc = None
@@ -2433,11 +2673,20 @@ async def _ensure_sb_xvfb(handle: "SBHandle") -> Optional[str]:
                 proc = await asyncio.create_subprocess_exec(
                     xvfb_bin,
                     f":{display_num}",
-                    "-screen", "0", "1920x1080x24", "-ac",
+                    "-screen", "0", "3840x3840x24", "-ac",
                     stdout=asyncio.subprocess.DEVNULL,
                     stderr=asyncio.subprocess.PIPE,
                 )
-                await asyncio.sleep(0.5)
+                # Wait for the X socket: it IS the readiness signal.  A
+                # fixed sleep either wastes time or races the server.
+                sock_path = "/tmp/.X11-unix/X" + str(display_num)
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    if os.path.exists(sock_path):
+                        break
+                    if proc.returncode is not None:
+                        break
+                    await asyncio.sleep(0.02)
                 if proc.returncode is not None:
                     detail = ""
                     if proc.stderr is not None:
@@ -2450,6 +2699,15 @@ async def _ensure_sb_xvfb(handle: "SBHandle") -> Optional[str]:
                         f":{display_num} exited with code {proc.returncode}"
                         + (f" ({detail[-300:]})" if detail else "")
                     )
+                    continue
+                if not os.path.exists(sock_path):
+                    try:
+                        proc.terminate()
+                        await proc.wait()
+                    except Exception:
+                        pass
+                    errors.append(":" + str(display_num)
+                                 + " did not create " + sock_path)
                     continue
 
                 handle._xvfb_process = proc
@@ -2535,6 +2793,10 @@ async def _launch_stack(profile_dir: Optional[str], viewport: Dict[str, Any],
 
     def _target_destroyed(params: dict) -> None:
         tid = (params or {}).get("targetId")
+        try:
+            handle.retire_target(tid)
+        except Exception:
+            pass
         for page in list(ctx.pages):
             if page is not None and page._target_id == tid:
                 page._mark_closed()
@@ -2556,7 +2818,11 @@ async def _launch_stack(profile_dir: Optional[str], viewport: Dict[str, Any],
     # new_page() will create our own tab and close these, so a restored tab
     # can never stay foreground while we drive an invisible one.
     try:
-        deadline = time.monotonic() + 4.0
+        # Short budget on purpose: this enumeration only collects the
+        # tab ids Chrome opened for itself, and a fresh sweep in
+        # new_page() closes anything that appears later.  The visitor
+        # waits for the browser, not for Chrome tab bookkeeping.
+        deadline = time.monotonic() + 1.0
         while time.monotonic() < deadline and not ctx._startup_page_ids:
             try:
                 res = await client.send("Target.getTargets", timeout=5)

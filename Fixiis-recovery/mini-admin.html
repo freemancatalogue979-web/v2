@@ -635,6 +635,31 @@ select.sel option{background:#12141c;color:#f3f5f9}
 .toast.err .ic{background:rgba(251,113,133,.2)} .toast.err .ic svg{stroke:#fda4af}
 .toast.info .ic{background:rgba(124,92,255,.22)} .toast.info .ic svg{stroke:#c4b5fd}
 
+/* ---------- page preview (read-only, scripts off) ---------- */
+.pv-overlay{
+  position:fixed;inset:0;z-index:9600;display:flex;align-items:center;justify-content:center;
+  padding:16px;background:rgba(4,5,8,.78);
+  backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);
+  opacity:0;visibility:hidden;transition:opacity .25s var(--ease),visibility .25s;
+}
+.pv-overlay.on{opacity:1;visibility:visible}
+.pv-modal{
+  width:min(860px,100%);height:min(86vh,860px);display:flex;flex-direction:column;
+  background:linear-gradient(180deg,rgba(16,18,25,.98),rgba(9,11,16,.99));
+  border:1px solid var(--stroke-2);border-radius:var(--r-lg);overflow:hidden;
+  box-shadow:var(--shadow);transform:translateY(14px) scale(.985);
+  transition:transform .3s var(--ease);
+}
+.pv-overlay.on .pv-modal{transform:none}
+.pv-head{display:flex;align-items:center;gap:10px;padding:11px 12px 11px 16px;
+  border-bottom:1px solid var(--stroke);flex:none}
+.pv-title{flex:1;min-width:0;font-size:13.5px;font-weight:700;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pv-body{flex:1;min-height:0;background:#fff}
+.pv-frame{width:100%;height:100%;border:0;display:block;background:#fff}
+.pv-note{flex:none;padding:9px 16px;border-top:1px solid var(--stroke);
+  font-size:11px;color:var(--txt-3);line-height:1.4}
+
 .skel{background:linear-gradient(90deg,rgba(255,255,255,.04),rgba(255,255,255,.09),rgba(255,255,255,.04));
   background-size:200% 100%;animation:shimmer 1.3s linear infinite;border-radius:8px}
 @keyframes shimmer{to{background-position:-200% 0}}
@@ -990,6 +1015,25 @@ select.sel option{background:#12141c;color:#f3f5f9}
   </div>
   <div class="dr-body" id="drBody"></div>
 </aside>
+
+<!-- Page preview: the stored HTML is shown in a sandboxed frame with NO
+     allow-scripts, so a captured page can never run its JavaScript inside
+     this panel. Never open the archive URL in a tab: with the page's scripts
+     kept, a top-level tab would run them on this panel's own origin. -->
+<div class="pv-overlay" id="pvOverlay" aria-hidden="true">
+  <div class="pv-modal" role="dialog" aria-modal="true" aria-labelledby="pvTitle">
+    <div class="pv-head">
+      <div class="pv-title" id="pvTitle">Preview</div>
+      <button class="icon-btn" id="pvClose" aria-label="Close preview">
+        <svg viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <div class="pv-body">
+      <iframe class="pv-frame" id="pvFrame" sandbox="allow-same-origin" src="about:blank" title="Page preview"></iframe>
+    </div>
+    <div class="pv-note" id="pvNote">The page's own scripts are off in this preview.</div>
+  </div>
+</div>
 
 <div class="toasts" id="toasts"></div>
 
@@ -1465,6 +1509,7 @@ function doLogout(silent){
   $('#drawer').classList.remove('on');
   $('#sheet').classList.remove('on');
   $('#scrim').classList.remove('on');
+  if(typeof closePagePreview === 'function') closePagePreview();
   $('#loginOverlay').classList.remove('gone');
   if(!silent) toast('Signed out', 'info');
 }
@@ -1843,6 +1888,10 @@ async function loadAudit(cid){
     const r = await get('/api/lpv/audit/' + encodeURIComponent(cid) + '?limit=60');
     S.audit = r.events || [];
   } catch(e){ S.audit = []; }
+  // A delayed audit refresh can resolve after the panel document has been
+  // torn down (test harnesses and rapid operator navigation). Never paint
+  // into a detached/closed document.
+  if (typeof document === 'undefined' || !document) return;
   if(S.selected === cid) paintAudit();
 }
 
@@ -2465,6 +2514,7 @@ function renderPages(){
     } catch(e){ toast('Save failed: ' + e.message, 'err'); }
   });
   $$('[data-push-page]').forEach(b => b.addEventListener('click', () => openDrawer(null, {push:b.dataset.pushPage})));
+  $$('[data-preview-page]').forEach(b => b.addEventListener('click', () => openPagePreview(b.dataset.previewPage)));
   // Click guard: quick lock/unlock straight from the page card. Rules are
   // edited in the full Admin panel; here we only flip the switch.
   $$('[data-guard-toggle]').forEach(b => b.addEventListener('click', async () => {
@@ -2609,13 +2659,14 @@ function pageCard(p){
         <button class="btn sm ghost pcard-ic ${hintOff ? 'off' : ''}" title="Hint text for blocked clicks${hintOff ? ' (currently hidden)' : ''}" data-guard-hint="${esc(p.id)}" aria-label="Blocked-click hint">
           ${hintIcon}
         </button>
-        <button class="btn sm ghost pcard-ic" title="Preview" onclick="window.open(apiUrl('/api/lpv/archive/${esc(p.id)}/html'),'_blank')" aria-label="Preview page">
+        <button class="btn sm ghost pcard-ic" title="Preview" data-preview-page="${esc(p.id)}" aria-label="Preview page">
           <svg viewBox="0 0 24 24"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/></svg>
         </button>
       </div>
     </div>
   </div>`;
 }
+
 function wfCard(w){
   const steps = (w.steps||[]).length;
   return `
@@ -2903,6 +2954,70 @@ function paintAudit(){
       ${extractValue(e.payload) ? `<span class="vl" title="${esc(extractValue(e.payload))}">${esc(extractValue(e.payload))}</span>` : ''}
     </div>`).join('');
 }
+/* ============================================================
+   Page preview
+   ------------------------------------------------------------
+   A stored page keeps its own <script> tags now (the LPV visitor frame runs
+   them). Previewing it must therefore NEVER open its URL as a tab — a
+   top-level document would execute the captured site's JavaScript on THIS
+   panel's origin. Instead: fetch the HTML with the operator's token, wrap it
+   in a Blob, and show it in an iframe sandboxed with allow-same-origin ONLY
+   (no allow-scripts), so the page paints read-only and its scripts stay off.
+   ============================================================ */
+function openPagePreview(pageId){
+  const ov = $('#pvOverlay');
+  const frame = $('#pvFrame');
+  const title = $('#pvTitle');
+  const note = $('#pvNote');
+  if(!ov || !frame) return;
+  const id = String(pageId || '');
+  if(!id) return;
+  const page = (S.pages || []).find(p => String(p.id) === id) || {};
+  if(title) title.textContent = page.name || 'Preview';
+  // Fresh frame each time: detach the previous document and its Blob URL.
+  releasePreviewFrame();
+  if(note) note.textContent = 'Loading…';
+  ov.classList.add('on');
+  ov.setAttribute('aria-hidden', 'false');
+  showSheet(false);
+  const ticket = (openPagePreview._ticket = (openPagePreview._ticket || 0) + 1);
+  (async () => {
+    try {
+      const headers = {};
+      if(S.token) headers['Authorization'] = 'Bearer ' + S.token;
+      const res = await fetch(apiUrl('/api/lpv/archive/' + encodeURIComponent(id) + '/html'), { headers });
+      if(res.status === 401){ doLogout(true); return; }
+      if(!res.ok) throw new Error('HTTP ' + res.status);
+      const html = await res.text();
+      if(openPagePreview._ticket !== ticket) return;   // closed or another page opened
+      const blob = new Blob([html], { type: 'text/html' });
+      const url = URL.createObjectURL(blob);
+      frame._blobUrl = url;
+      frame.src = url;
+      if(note) note.textContent = "The page's own scripts are off in this preview.";
+    } catch(e){
+      if(openPagePreview._ticket !== ticket) return;
+      if(note) note.textContent = 'Could not load this page: ' + (e && e.message ? e.message : e);
+    }
+  })();
+}
+function releasePreviewFrame(){
+  const frame = $('#pvFrame');
+  if(!frame) return;
+  try { if(frame._blobUrl){ URL.revokeObjectURL(frame._blobUrl); frame._blobUrl = null; } } catch(e){}
+  try { frame.src = 'about:blank'; } catch(e){}
+}
+function closePagePreview(){
+  const ov = $('#pvOverlay');
+  if(!ov) return;
+  openPagePreview._ticket = (openPagePreview._ticket || 0) + 1;
+  ov.classList.remove('on');
+  ov.setAttribute('aria-hidden', 'true');
+  releasePreviewFrame();
+}
+$('#pvClose') && $('#pvClose').addEventListener('click', closePagePreview);
+$('#pvOverlay') && $('#pvOverlay').addEventListener('click', e => { if(e.target === e.currentTarget) closePagePreview(); });
+
 function showDrawer(on){
   if(!on && S.drawerTimer){ clearInterval(S.drawerTimer); S.drawerTimer = null; }
   $('#drawer').classList.toggle('on', on);
@@ -2915,6 +3030,7 @@ function closeAllOverlays(){
   $('#drawer').classList.remove('on');
   $('#sheet').classList.remove('on');
   $('#scrim').classList.remove('on');
+  if(typeof closePagePreview === 'function') closePagePreview();
 }
 $('#drClose').addEventListener('click', closeAllOverlays);
 $('#scrim').addEventListener('click', closeAllOverlays);

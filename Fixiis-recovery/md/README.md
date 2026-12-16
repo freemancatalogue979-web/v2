@@ -512,6 +512,56 @@ Over HTTP: `GET`/`PUT /api/lpv/pages/<id>/actions`.
 
 ---
 
+## Pushed pages keep their JavaScript
+
+A **pushed page** (a saved page served from `/api/lpv/archive/<id>/html` and
+shown to a visitor in `client.html`) is delivered with its own `<script>` tags
+and they **run inside the LPV iframe**. Nothing strips them:
+
+* **Server** — `lpv_archive_html` serves the stored HTML with bindings applied
+  and a validated `<base>` re-injected. The sanitizer that runs on the way in
+  and on the way out only removes `sandbox` attributes, `<meta>` CSP tags and
+  `<base href>`; script bodies and inline handlers pass through untouched.
+  (`LPV_STRIP_SCRIPTS` is gone — there is no script strip on the LPV path.)
+* **Client** — `LPV.showPage` puts the fetched document verbatim into an
+  unsandboxed `blob:` iframe (`<iframe data-lpv-frame>`), so a normal
+  browsing context executes its scripts, forms and timers as on the real page.
+  The client page's CSP already allows inline/eval/data:/blob: scripts
+  (middleware + injected `<meta>`).
+* **Event listeners** — the capture-phase `click` / `submit` / `input` /
+  `blur` listeners on the iframe document only **observe** for the admin's
+  preview stream (`lpv_event` with `preview_only: true`). An allowed click,
+  keystroke or form submission is **not** cancelled or stopped, so the page's
+  own handlers see it like the real site. Two things still cancel on purpose:
+  * a click matched by a page **action** — the operator's mapped target wins
+    over the page's own `href`/`onclick` (see *Click actions*);
+  * anything the **click guard** blocks on a locked page — swallowed before
+    the page's scripts see it, with `_guardBlocked` reporting the attempt.
+* The **streamed DOM mirror** (a live browser relayed to the operator, see
+  *Scrolling a mirrored page*) is separate and still HTML+CSS only: its
+  captures strip scripts at the source.
+* **Admin and mini-panel previews** (the archive card preview, the *Pick*
+  dialog, the version preview in `Admin.html`, and the mini panel's Preview
+  button) render inside `sandbox="allow-same-origin"` so a preview never runs
+  the page's scripts inside the panel. The mini panel fetches the page with
+  the operator's token, wraps it in a `Blob` and shows it in its own sandboxed
+  frame — it never opens the archive URL in a tab.
+* **Direct document loads are inert** — the raw-HTML routes under `/api/lpv/`
+  (`archive/<id>/html`, `archive/<id>/versions/<n>`, `domains/<d>/spinner.html`,
+  `workflows/<id>/redirect.html`) carry a CSP `sandbox allow-same-origin` (no
+  `allow-scripts`). A pasted URL, a preview tab or a bare iframe `src` paints
+  the stored page with scripts, forms, popups and top navigation disabled,
+  instead of running the captured site's JavaScript on the panel's origin.
+  This does **not** touch the visitor path: `client.html` `fetch()`es the
+  HTML and renders it in a `blob:` iframe, and a response CSP only governs
+  documents rendered from the response itself — the blob document inherits
+  the client page's own CSP (no sandbox), so the pushed page stays fully
+  interactive in the LPV frame. The security-headers middleware keeps a CSP
+  a route has already set, so this route-level policy is what the browser
+  receives.
+
+---
+
 ## Turning the visitor pages off (the one switch in the mini panel)
 
 The mini panel has a single row under its title — **Visitor pages** — with a
@@ -1249,11 +1299,14 @@ offset, DST, the date line, and the fallback when the server uses its own clock)
 
 ## Scrolling a mirrored page
 
-A captured page arrives as HTML + CSS with its scripts removed, so anything the
-original page moved with **script** cannot move here. The most common shape is
-a full-height shell (`height:100%` + `overflow:hidden`) wrapping several screens
-of content, with a scroll handler that is no longer there: the page is all
-there, but nothing scrolls. It reads as "the client is blocking my scroll".
+A streamed capture arrives as HTML + CSS with its scripts removed, so anything
+the original page moved with **script** cannot move here. (A **pushed LPV
+page** keeps its own scripts — see *Pushed pages keep their JavaScript* — but
+the rescue below applies to it too, for a page whose own scroll handler never
+ran or failed.) The most common shape is a full-height shell (`height:100%` +
+`overflow:hidden`) wrapping several screens of content, with a scroll handler
+that is no longer there: the page is all there, but nothing scrolls. It reads
+as "the client is blocking my scroll".
 
 `client.html` puts the page back under your finger without changing how it
 looks:

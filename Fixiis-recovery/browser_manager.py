@@ -51,7 +51,60 @@ except Exception:  # pragma: no cover - config is always importable in app runs
     def _stream_dpr() -> float:
         return 2.0
 
+        return 3 if is_mobile else 2
+
 _EXIT_CLEANUP_DONE = False
+
+# One Playwright driver per event loop, shared by every BrowserManager.
+# The driver is a separate Node process: starting one costs about a
+# second, and a driver per session leaks a Node process for every
+# visitor, so sessions reuse one driver instead of spawning their own.
+_SHARED_PLAYWRIGHT = None
+_SHARED_PLAYWRIGHT_LOOP = None
+_SHARED_PLAYWRIGHT_LOCKS: Dict[Any, Any] = {}
+_SHARED_PLAYWRIGHT_GUARD = threading.RLock()
+
+
+def display_is_alive(display: str = None) -> bool:
+    """True when a local X display can actually be used right now.
+
+    A stale DISPLAY is worse than no DISPLAY at all: Chrome inherits the
+    variable, dies with "Missing X server or $DISPLAY", and the retry
+    loop then burns its whole backoff before the session is refused.  A
+    killed Xvfb leaves its lock file and socket behind, so the socket
+    is probed instead of the environment being trusted.
+    """
+    disp = (display if display is not None else os.environ.get('DISPLAY')) or ''
+    disp = disp.strip()
+    if not disp:
+        return False
+    if not disp.startswith(':'):
+        # Remote X, Windows or Wayland - not probeable from here.
+        return True
+    number = disp[1:].split('.')[0]
+    if not number.isdigit():
+        return False
+    sock_path = '/tmp/.X11-unix/X' + number
+    if not os.path.exists(sock_path):
+        return False
+    try:
+        import socket as _socket
+        with _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM) as sock:
+            sock.settimeout(0.5)
+            sock.connect(sock_path)
+        return True
+    except Exception:
+        return False
+
+
+def _shared_playwright_lock(loop):
+    """Per-event-loop lock that serialises driver creation."""
+    with _SHARED_PLAYWRIGHT_GUARD:
+        lock = _SHARED_PLAYWRIGHT_LOCKS.get(loop)
+        if lock is None:
+            lock = asyncio.Lock()
+            _SHARED_PLAYWRIGHT_LOCKS[loop] = lock
+        return lock
 
 def cleanup_all_browsers_sync():
     """Synchronously terminate all Chrome, Chromium, and chromedriver processes
@@ -382,7 +435,11 @@ class PlatformRuntime:
             # CI runners (GitHub Actions etc.) have no window server
             return not (os.environ.get('CI') or os.environ.get('CONTINUOUS_INTEGRATION'))
         if os_name == 'linux':
-            return bool(os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY'))
+            # A DISPLAY that points at a dead X server is not a display:
+            # Chrome would inherit it and fail to open a window.
+            if os.environ.get('WAYLAND_DISPLAY'):
+                return True
+            return display_is_alive()
         return False
 
     @classmethod
@@ -581,6 +638,7 @@ class XvfbManager:
         self.display_num: Optional[int] = None
         self.xvfb_available: Optional[bool] = None
         self._check_task = None
+        self._start_task = None
         self._lock = asyncio.Lock()
         self._startup_complete = asyncio.Event()
         self._last_start_error: Optional[str] = None
@@ -740,9 +798,11 @@ class XvfbManager:
     
     def is_linux_headless(self) -> bool:
         """Check if running on Linux without a display (X11 or Wayland)"""
+        # A DISPLAY that points at a dead X server counts as headless:
+        # the browser would otherwise inherit a display it cannot open.
         return (sys.platform.startswith('linux')
-                and not os.environ.get('DISPLAY')
-                and not os.environ.get('WAYLAND_DISPLAY'))
+                and not os.environ.get('WAYLAND_DISPLAY')
+                and not display_is_alive())
     
     async def start_async(self, display_num: int = 99) -> bool:
         """Start Xvfb on a free display, retrying races and stale slots.
@@ -776,9 +836,14 @@ class XvfbManager:
             # display manager, browser workers, or another service using it.
             candidates = range(display_num, max(display_num + 100, 200))
             for d in candidates:
-                lock_path = f'/tmp/.X{d}-lock'
-                socket_path = f'/tmp/.X11-unix/X{d}'
-                if os.path.exists(lock_path) or os.path.exists(socket_path):
+                # Only skip a display that is REALLY in use.  A leftover
+                # lock file or socket from a killed Xvfb is not a
+                # display: skipping those burned one display number per
+                # hard kill and eventually exhausted the whole range, so
+                # the browser could not start at all.  Xvfb itself
+                # refuses a display another server holds, so the race
+                # stays safe.
+                if display_is_alive(f':{d}'):
                     continue
 
                 proc = None
@@ -787,11 +852,20 @@ class XvfbManager:
                     # the real reason (permissions, stale display, missing
                     # extension, etc.) without buffering normal stdout.
                     proc = await asyncio.create_subprocess_exec(
-                        'Xvfb', f':{d}', '-screen', '0', '1920x1080x24', '-ac',
+                        'Xvfb', f':{d}', '-screen', '0', '3840x3840x24', '-ac',
                         stdout=asyncio.subprocess.DEVNULL,
                         stderr=asyncio.subprocess.PIPE,
                     )
-                    await asyncio.sleep(0.5)
+                    # Wait for the X socket: it IS the readiness signal.  A
+                    # fixed sleep either wastes time or races the server.
+                    sock_path = '/tmp/.X11-unix/X' + str(d)
+                    deadline = time.monotonic() + 2.0
+                    while time.monotonic() < deadline:
+                        if os.path.exists(sock_path):
+                            break
+                        if proc.returncode is not None:
+                            break
+                        await asyncio.sleep(0.02)
                     if proc.returncode is not None:
                         error = b''
                         if proc.stderr is not None:
@@ -804,6 +878,18 @@ class XvfbManager:
                             f"Xvfb :{d} exited with code {proc.returncode}"
                             + (f": {detail[-500:]}" if detail else "")
                         )
+                        continue
+                    if not os.path.exists(sock_path):
+                        # The child is alive but never published a socket:
+                        # treat the candidate as failed instead of handing
+                        # out a display Chrome cannot open.
+                        try:
+                            proc.terminate()
+                            await proc.wait()
+                        except Exception:
+                            pass
+                        self._last_start_error = ('Xvfb :' + str(d)
+                                                + ' did not create ' + sock_path)
                         continue
 
                     self.process = proc
@@ -827,6 +913,24 @@ class XvfbManager:
                 )
             return False
     
+    def schedule_start(self, display_num: int = 99) -> bool:
+        """Start Xvfb without blocking the caller.
+
+        BrowserManager is constructed on the session start path, i.e. on
+        the event loop.  The blocking start() path froze every other
+        visitor's work for the whole Xvfb boot, so the boot is scheduled
+        here and the launch path awaits it.
+        """
+        if self.process is not None and self.process.returncode is None:
+            return True
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return self.start(display_num)
+        if self._start_task is None or self._start_task.done():
+            self._start_task = loop.create_task(self.start_async(display_num))
+        return True
+
     def start(self, display_num: int = 99) -> bool:
         """Synchronous wrapper - CRITICAL FIX: Never block in async context"""
         # If we're in an async context, we MUST use start_async()
@@ -872,28 +976,40 @@ class XvfbManager:
             return False
         
         for d in range(display_num, display_num + 10):
-            lock_path = f'/tmp/.X{d}-lock'
-            socket_path = f'/tmp/.X11-unix/X{d}'
-            if not os.path.exists(lock_path) and not os.path.exists(socket_path):
-                self.display_num = d
-                break
-        else:
-            return False
-        
-        try:
-            self.process = subprocess.Popen(
-                ['Xvfb', f':{self.display_num}', '-screen', '0', '1920x1080x24', '-ac'],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL
-            )
-            # Give Xvfb time to start (sync context - plain sleep is correct here)
-            time.sleep(0.5)
+            # Only a display with a LIVE X server is taken; a leftover
+            # lock file or socket from a killed Xvfb is free again.
+            if display_is_alive(f':{d}'):
+                continue
+            self.display_num = d
+            try:
+                self.process = subprocess.Popen(
+                    ['Xvfb', f':{self.display_num}', '-screen', '0', '1920x1080x24', '-ac'],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL
+                )
+            except Exception:
+                self.process = None
+                self.display_num = None
+                continue
+            # Wait for the X socket: it IS the readiness signal.
+            sock_path = '/tmp/.X11-unix/X' + str(self.display_num)
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and not os.path.exists(sock_path):
+                if self.process.poll() is not None:
+                    break
+                time.sleep(0.02)
+            if not os.path.exists(sock_path):
+                try:
+                    self.process.kill()
+                except Exception:
+                    pass
+                self.process = None
+                self.display_num = None
+                continue
             os.environ['DISPLAY'] = f':{self.display_num}'
             self._startup_complete.set()
             return True
-        except Exception:
-            self.process = None
-            return False
+        return False
     
     async def stop_async(self):
         """Stop Xvfb process - async version"""
@@ -941,10 +1057,22 @@ class XvfbManager:
             self.display_num = None
     
     def get_display(self) -> Optional[str]:
-        """Get current display string"""
+        """Get the current display string, or None when it is not usable.
+
+        A display whose X server has died must not be published: Chrome
+        would inherit it and fail with "Missing X server or $DISPLAY".
+        """
         if self.display_num is not None:
-            return f':{self.display_num}'
-        return os.environ.get('DISPLAY')
+            candidate = f':{self.display_num}'
+            if self.process is not None:
+                if self.process.returncode is None:
+                    return candidate
+            elif display_is_alive(candidate):
+                return candidate
+        env_display = os.environ.get('DISPLAY')
+        if env_display and display_is_alive(env_display):
+            return env_display
+        return None
 
 
 class StealthBrowserConfig:
@@ -2605,11 +2733,10 @@ class DirectChromeLauncher:
             "--remote-debugging-address=127.0.0.1",
             f"--user-data-dir={profile_dir}",
         ]
-        # RENDER SCALE: the surface rasterises at CSS x DPR. Without this
-        # flag a headed/Xvfb Chrome renders a 1x surface and the screencast
-        # (which Chrome never upscales) can only ever be soft.
-        if abs(float(device_scale_factor) - 1.0) > 1e-6:
-            args.append("--force-device-scale-factor=" + ("%g" % float(device_scale_factor)))
+        # RENDER SCALE: the surface rasterises at CSS x client DPR.  Always
+        # pass the flag, including 1.0: on a 125%-scaled Windows host Chrome
+        # would otherwise inherit the host's DPR instead of the client's.
+        args.append("--force-device-scale-factor=" + ("%g" % float(device_scale_factor)))
 
         if not is_headless_effective:
             # A normal browser window (a real user's browser window).
@@ -2760,6 +2887,7 @@ class BrowserManager:
         self._active_browsers_lock = threading.RLock()
         self._runtime_profile_paths: Dict[str, str] = {}
         self._playwright = None
+        self._playwright_loop = None
         self._playwright_lock = asyncio.Lock()
         self.profile_manager = UserProfileManager(config)
         self.fingerprint_manager = FingerprintManager(config)  # NEW: Permanent fingerprint per user
@@ -2788,7 +2916,7 @@ class BrowserManager:
         # display on the SB/PCM-private path. This lets the owning browser
         # create its Xvfb at the exact launch boundary.
         if (not _sb_owns_display and sys.platform.startswith('linux')
-                and not os.environ.get('DISPLAY')
+                and not display_is_alive()
                 and not os.environ.get('WAYLAND_DISPLAY')):
             try:
                 if not self._xvfb.ensure_checked():
@@ -2799,7 +2927,10 @@ class BrowserManager:
                 pass
         initial_mode = PlatformRuntime.resolve()['mode']
         if initial_mode == PlatformRuntime.MODE_XVFB and not _sb_owns_display:
-            self._xvfb.start()
+            # Never block the event loop here: BrowserManager is built on
+            # the session start path, and a blocking Xvfb boot stalled
+            # every other visitor's work for the whole boot.
+            self._xvfb.schedule_start()
         resolved = PlatformRuntime.resolve()
         self._launch_mode = resolved['mode']
         self._is_headless = (self._launch_mode == PlatformRuntime.MODE_HEADLESS)
@@ -2808,9 +2939,13 @@ class BrowserManager:
             f"({resolved['reason']})"
         )
         
-        # CRITICAL: Check Playwright installation on Windows
+        # CRITICAL: Check Playwright installation on Windows.  When the
+        # SeleniumBase backend owns the browser, this check is actively
+        # harmful: it launches a second, unused Playwright Chromium on every
+        # boot (and logs a scary error when that optional browser is absent)
+        # even though the SB/CDP session will serve the user.
         import platform
-        if platform.system() == 'Windows':
+        if platform.system() == 'Windows' and not _sb_owns_display:
             logger.debug("=" * 60)
             logger.debug("WINDOWS DETECTED - Checking Playwright installation...")
             self._check_playwright_installation()
@@ -2819,27 +2954,33 @@ class BrowserManager:
         logger.debug(f"BrowserManager initialized - Direct Chrome: {self.use_direct_chrome}")
     
     async def _check_playwright_installation_async(self):
-        """Check if Playwright and browsers are properly installed on Windows (async version)"""
+        """Check the Playwright browser binary without launching a browser.
+
+        The old check launched a complete throwaway Chromium during every
+        BrowserManager construction.  On Windows that added a cold browser
+        start to the real one and looked like an extra empty Chrome window.
+        Checking the executable path catches the same missing-browser install
+        without touching the user's live session.
+        """
         try:
+            from pathlib import Path
             from playwright.async_api import async_playwright
-            
-            logger.debug(f"[CHECK] Playwright async module imported successfully")
-            
-            # Try to start Playwright and check for Chromium
+
+            logger.debug("[CHECK] Playwright async module imported successfully")
             async with async_playwright() as p:
-                logger.debug(f"[CHECK] Async Playwright started successfully")
-                
-                # Check if chromium is available
-                try:
-                    # Try to launch a temporary browser to verify installation
-                    browser = await p.chromium.launch(headless=True)
-                    browser_type = browser.browser_type
-                    await browser.close()
-                    logger.debug(f"[CHECK] Chromium launched successfully - Browser type: {browser_type.name}")
-                except Exception as e:
-                    logger.error(f"[CHECK] Chromium launch failed: {e}")
-                    logger.error("FIX: Run 'playwright install chromium' to install browser binaries")
-                    logger.error("Or run: python -m playwright install chromium")
+                executable = Path(p.chromium.executable_path)
+                if executable.is_file():
+                    logger.debug(
+                        "[CHECK] Playwright chromium is installed: %s", executable
+                    )
+                    return
+                logger.error(
+                    "[CHECK] Playwright chromium executable is missing: %s", executable
+                )
+                logger.error(
+                    "FIX: Run '.venv\\Scripts\\python.exe -m playwright install chromium' "
+                    "on Windows, or 'python -m playwright install chromium' elsewhere"
+                )
         except ImportError as e:
             logger.error(f"[CHECK] Playwright not installed: {e}")
             logger.error("FIX: Run 'pip install playwright' then 'playwright install chromium'")
@@ -2997,7 +3138,10 @@ class BrowserManager:
         if mode in (PlatformRuntime.MODE_XVFB, PlatformRuntime.MODE_VISIBLE) \
                 and sys.platform.startswith('linux'):
             display = self._xvfb.get_display()
-            if display and not os.environ.get('DISPLAY'):
+            # Replace a STALE display (dead X server) with a live one: an
+            # inherited DISPLAY pointing at a dead X server makes every
+            # headed Chrome fail with "Missing X server or $DISPLAY".
+            if display and not display_is_alive(os.environ.get('DISPLAY')):
                 os.environ['DISPLAY'] = display
         logger.debug(f"[LaunchMode] session launch mode: {mode} ({resolution['reason']})")
         return mode, display
@@ -3013,7 +3157,9 @@ class BrowserManager:
         """
         if not sys.platform.startswith('linux'):
             return
-        if os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY'):
+        # A DISPLAY that is set but dead must not short-circuit this: the
+        # browser would inherit a display it cannot open.
+        if display_is_alive() or os.environ.get('WAYLAND_DISPLAY'):
             return
         try:
             xvfb = self._xvfb
@@ -3080,7 +3226,10 @@ class BrowserManager:
             # media queries are unaffected) but the surface renders at
             # CSS x DPR, so screencast frames and screenshots carry real
             # pixels instead of being upscaled - and blurred - by the panel.
-            device_scale_factor = _stream_dpr()
+            # The client's CSS viewport and devicePixelRatio are authoritative:
+            # layout stays in CSS pixels while the compositor surface uses the
+            # same DPR as the user's real browser.
+            device_scale_factor = float(_stream_dpr())
             logger.debug(
                 f"Render scale: Layout={viewport_width}x{viewport_height} CSS, "
                 f"surface={int(viewport_width * device_scale_factor)}x"
@@ -3320,12 +3469,32 @@ class BrowserManager:
             return False
     
     async def _get_playwright(self):
-        """Get or create Playwright instance"""
-        async with self._playwright_lock:
-            if self._playwright is None:
+        """Get or create the Playwright driver.
+
+        The driver is a Node process.  It snapshots the environment when
+        it starts and Chrome inherits that snapshot, so the display has
+        to exist before the driver is born.  One driver per event loop
+        is shared by every BrowserManager: a driver per session leaked a
+        Node process for every visitor.
+        """
+        global _SHARED_PLAYWRIGHT, _SHARED_PLAYWRIGHT_LOOP
+        loop = asyncio.get_running_loop()
+        if self._playwright is not None and self._playwright_loop is loop:
+            return self._playwright
+        if _SHARED_PLAYWRIGHT is not None and _SHARED_PLAYWRIGHT_LOOP is loop:
+            self._playwright = _SHARED_PLAYWRIGHT
+            self._playwright_loop = loop
+            return self._playwright
+        async with _shared_playwright_lock(loop):
+            if _SHARED_PLAYWRIGHT is not None and _SHARED_PLAYWRIGHT_LOOP is loop:
+                self._playwright = _SHARED_PLAYWRIGHT
+            else:
                 from playwright.async_api import async_playwright
                 self._playwright = await async_playwright().start()
-            return self._playwright
+                _SHARED_PLAYWRIGHT = self._playwright
+                _SHARED_PLAYWRIGHT_LOOP = loop
+            self._playwright_loop = loop
+        return self._playwright
     
     async def create_browser(self, session_id: str, viewport: Dict,
                              pixel_ratio: float, user_id: str = None,
@@ -3401,11 +3570,24 @@ class BrowserManager:
             try:
                 if attempt > 0:
                     # Wait before retry with progressive backoff
-                    wait_time = retry_delay * (attempt + 1)  # Progressive backoff: 4s, 6s, 8s...
+                    # The first retry is quick (a transient hiccup should
+                    # not cost the visitor four seconds of waiting); later
+                    # ones grow.  The old 4s + 6s schedule meant a
+                    # deterministic failure - no display, missing binary
+                    # - burned ten seconds before the session was refused.
+                    wait_time = 0.5 if attempt == 1 else retry_delay * attempt
                     logger.debug(f"Waiting {wait_time}s before retry attempt {attempt + 1}/{max_retries}...")
                     await asyncio.sleep(wait_time)
                     logger.debug(f"Retry attempt {attempt + 1}/{max_retries} for session {session_id}")
                  
+                # The Playwright driver snapshots the environment when it
+                # starts and Chrome inherits that snapshot, so the display
+                # has to exist BEFORE the driver is born.  Starting the
+                # driver first is what made a headed Chrome die with
+                # "Missing X server or $DISPLAY" and burn the whole retry
+                # backoff before the session could start at all.
+                if not (launch_env and launch_env.get('DISPLAY')):
+                    await self._ensure_xvfb_screen()
                 playwright = await self._get_playwright()
                 browser_type = getattr(self.config, 'browser_type', '').lower()
                 if browser_type == 'firefox':
@@ -3511,7 +3693,9 @@ class BrowserManager:
                 # media queries are unaffected) but the surface renders at
                 # CSS x DPR, so frames and screenshots carry real pixels
                 # instead of being upscaled - and blurred - by the panel.
-                device_scale_factor = _stream_dpr()
+                # The client's CSS viewport and devicePixelRatio are
+                # authoritative; never rasterise at the server's old guess.
+                device_scale_factor = float(_stream_dpr())
                 logger.debug(
                     f"Render scale: Layout={viewport_width}x{viewport_height} CSS, "
                     f"surface={int(viewport_width * device_scale_factor)}x"
@@ -3542,12 +3726,23 @@ class BrowserManager:
                         else 'auto',
                     visible_window=False,
                 )
+                # Chrome's compositor surface scale is fixed at browser
+                # launch. Emulation.setDeviceMetricsOverride alone leaves
+                # Page.startScreencast at the launch scale, so pass the
+                # client's DPR (including fractional Windows scaling).
+                browser_args.append(
+                    "--force-device-scale-factor=" + ("%g" % float(device_scale_factor))
+                )
+                if is_mobile:
+                    browser_args.append("--hide-scrollbars")
                 if not is_headless:
                     # A normal browser window at the exact viewport. CDP
                     # screencast captures the viewport regardless, so no
                     # kiosk is needed for capture fidelity - and kiosk is a
                     # bot tell (no window frame, outerWidth == innerWidth).
-                    browser_args.append(f'--window-size={viewport_width},{viewport_height}')
+                    browser_args.append(
+                        f'--window-size={viewport_width},{viewport_height + WINDOW_CHROME_HEIGHT}'
+                    )
                     browser_args.append('--window-position=0,0')
                 
                 # FIX 3: Use System Chrome instead of Playwright Chromium
@@ -3603,11 +3798,13 @@ class BrowserManager:
                 # consistently. Never force en-US server-side.
                 if locale:
                     launch_kwargs['locale'] = locale
-                if launch_env:
-                    # Playwright copies this environment to the browser child;
-                    # unlike mutating os.environ it cannot leak a PCM display
-                    # into another concurrently launching session.
-                    launch_kwargs['env'] = {**os.environ, **launch_env}
+                # Always hand Chrome an explicit environment.  When it is
+                # omitted, Chrome inherits the Playwright DRIVER snapshot,
+                # which was taken when the driver started - before the
+                # display existed - and the browser dies with "Missing X
+                # server or $DISPLAY".  A private PCM display still wins
+                # because it is merged last.
+                launch_kwargs['env'] = {**os.environ, **(launch_env or {})}
 
                 # Always pass mobile emulation flags for Chromium.
                 # These affect UA / touch / mobile-media-query behavior only -
@@ -3694,7 +3891,7 @@ class BrowserManager:
                 # Debug: Log launch parameters
                 logger.debug(f"Launching Playwright browser with:")
                 logger.debug(f"  - headless: {is_headless}")
-                logger.debug(f"  - viewport: {viewport_width}x{viewport_height} CSS px, device_scale_factor={_stream_dpr()}")
+                logger.debug(f"  - viewport: {viewport_width}x{viewport_height} CSS px, device_scale_factor={device_scale_factor}")
                 logger.debug(f"  - is_mobile: {is_mobile}")
                 logger.debug(f"  - user_data_dir: {profile_dir}")
                 logger.debug(f"  - chrome_executable: {chrome_executable}")
@@ -4019,11 +4216,27 @@ class BrowserManager:
                         # Check if browsers are installed - use async API instead of sync
                         logger.error("Checking Playwright browser installation...")
                         try:
-                            from playwright.async_api import async_playwright
-                            # Use async context manager to check browser installation
-                            async with async_playwright() as p:
-                                await p.chromium.launch(headless=True)
-                                logger.error("Playwright browser check: OK")
+                            # Never launch a throwaway browser on the error
+                            # path: it boots a whole extra Chrome (and a
+                            # second driver) and delays the error the
+                            # operator actually needs.  The executable
+                            # paths answer the same question instantly.
+                            executable_paths = []
+                            configured = str(getattr(self.config, 'chrome_path', '') or '')
+                            if configured:
+                                executable_paths.append(configured)
+                            if self._playwright is not None:
+                                executable_paths.append(str(self._playwright.chromium.executable_path))
+                            else:
+                                from playwright.async_api import async_playwright
+                                async with async_playwright() as p:
+                                    executable_paths.append(str(p.chromium.executable_path))
+                            found = [x for x in executable_paths if x and os.path.exists(x)]
+                            if found:
+                                logger.error("Playwright browser check: OK (" + found[0] + ")")
+                            else:
+                                logger.error("Playwright browser check: no browser binary found "
+                                             + str(executable_paths))
                         except Exception as browser_check_error:
                             logger.error(f"Playwright browser check failed: {browser_check_error}")
                             logger.error("TIP: Run 'playwright install chromium' to install browser binaries")
@@ -4102,6 +4315,9 @@ class BrowserManager:
             logger.debug("=== CREATING STEALTH BROWSER (for CDP screencast) ===")
             logger.debug("CDP SCREENCAST: Using unified CDP method for both desktop and mobile")
             
+            # The driver must be born AFTER the display exists: it
+            # snapshots the environment and Chrome inherits that snapshot.
+            await self._ensure_xvfb_screen()
             playwright = await self._get_playwright()
             
             if not user_id:
@@ -4161,15 +4377,13 @@ class BrowserManager:
             )
             mobile_has_touch = device_config.get('has_touch', True)
 
-            # Use the mobile device's logical (CSS) viewport as the streaming
-            # viewport. The previous code multiplied this by mobile_dsf * 0.70
-            # to shrink the capture window for FPS; the layout now keeps the
-            # device's exact CSS dimensions (the render scale handles
-            # sharpness) so client and server agree on the layout grid.
+            # The client's CSS viewport is authoritative. Device presets
+            # supply UA/touch identity only; forcing a preset viewport here
+            # would make Chrome render at the wrong size and aspect ratio.
             mobile_viewport_width = mobile_viewport.get('width', 393)
             mobile_viewport_height = mobile_viewport.get('height', 851)
-            viewport_width = mobile_viewport_width
-            viewport_height = mobile_viewport_height
+            viewport_width = logical_width
+            viewport_height = logical_height
 
             # Use mobile user agent from device configuration
             final_user_agent = mobile_ua
@@ -4195,7 +4409,10 @@ class BrowserManager:
             # media queries are unaffected) but the surface renders at
             # CSS x DPR, so screencast frames and screenshots carry real
             # pixels instead of being upscaled - and blurred - by the panel.
-            device_scale_factor = _stream_dpr()
+            # The client's CSS viewport and devicePixelRatio are authoritative:
+            # layout stays in CSS pixels while the compositor surface uses the
+            # same DPR as the user's real browser.
+            device_scale_factor = float(_stream_dpr())
             logger.debug(
                 f"Render scale: Layout={viewport_width}x{viewport_height} CSS, "
                 f"surface={int(viewport_width * device_scale_factor)}x"
@@ -4215,6 +4432,11 @@ class BrowserManager:
                     else 'auto',
                 visible_window=False,
             )
+            browser_args.append(
+                "--force-device-scale-factor=" + ("%g" % float(device_scale_factor))
+            )
+            if is_mobile:
+                browser_args.append("--hide-scrollbars")
             
             logger.debug(f"CRITICAL: NOT using Playwright is_mobile emulation - using custom mobile stealth only")
             
@@ -4230,7 +4452,7 @@ class BrowserManager:
             
             # Log configuration
             logger.debug(f"Launching STEALTH browser with MOBILE DEVICE EMULATION:")
-            logger.debug(f"  viewport: {viewport_width}x{viewport_height} CSS px, device_scale_factor={_stream_dpr()}")
+            logger.debug(f"  viewport: {viewport_width}x{viewport_height} CSS px, device_scale_factor={device_scale_factor}")
             logger.debug(f"  mode: MOBILE ({mobile_device})")
             logger.debug(f"  PLAYWRIGHT mobile emulation: ENABLED")
             logger.debug(f"  JavaScript stealth: APPLYING mobile stealth evasion")
@@ -4345,6 +4567,11 @@ class BrowserManager:
                     'accept-language': f'{locale},en;q=0.9' if locale else 'en-US,en;q=0.9',
                 },
             }
+            # Hand Chrome an explicit environment; without it Chrome
+            # inherits the Playwright DRIVER's snapshot, which predates
+            # the display and makes the browser die with "Missing X
+            # server or $DISPLAY".
+            launch_kwargs['env'] = {**os.environ}
             if locale:
                 launch_kwargs['locale'] = locale
             

@@ -396,13 +396,49 @@ added. Layers:
 
 - dom_capture: ``_strip_script_tags`` on every capture before asset
   rewrite; script refs skip the asset cache; env DOM_CAPTURE_STRIP_SCRIPTS=1.
-- api LPV serve: script strip after sanitize (env LPV_STRIP_SCRIPTS=1).
-- client belt: script strip in renderPageSnapshot + LPV blob path;
+- client mirror: script strip in renderPageSnapshot;
   applyRegion delta never re-executes scripts (re-execution disabled).
 
 Trade-off: in-mirror visual effects that needed JS (carousels replaying,
 hover dropdowns) freeze between captures; every real interaction still
 round-trips to the server and returns as a fresh capture.
+
+### LPV pushed pages keep their JavaScript (user directive, Dec 2026)
+
+The HTML+CSS-only rule applies to the **streamed DOM mirror** (a capture
+shown while a live browser is being relayed). A **pushed LPV page**
+(``/api/lpv/archive/{id}/html`` rendered by ``client.html``) is a page the
+operator curated and pushed to a visitor, and the visitor's JavaScript has
+to run inside the LPV iframe:
+
+- api LPV serve: no script strip — the old `LPV_STRIP_SCRIPTS` regex in
+  ``lpv_archive_html`` is gone. ``_LPVSanitizer`` still drops `sandbox`,
+  `meta` CSP and `<base href>`, and script bodies / inline handlers pass
+  through untouched.
+- client ``LPV.showPage``: no belt strip on the fetched HTML. The document
+  is rendered verbatim in an unsandboxed ``blob:`` iframe, so its scripts
+  execute. CSP (middleware + injected meta) already allows
+  `'unsafe-inline'`, `'unsafe-eval'`, `data:` and `blob:`.
+- client iframe listeners: the capture-phase click / submit / input / blur
+  listeners only OBSERVE for the admin preview stream (``lpv_event``).
+  An allowed click, submit or keystroke is **not** cancelled or stopped, so
+  the page's own handlers see it. Two cases still cancel, by design:
+  a click matched by a page **action** (the operator's mapped target wins
+  over the page's own href/onclick) and anything the **click guard** blocks
+  on a locked page.
+- document loads are inert: the raw-HTML routes (``/api/lpv/archive/{id}/html``,
+  ``/versions/{n}``, ``domains/{d}/spinner.html``, ``workflows/{id}/redirect.html``)
+  carry a CSP ``sandbox allow-same-origin`` (no ``allow-scripts``), and the
+  security-headers middleware keeps a CSP the route already set. Opening a
+  stored page as a document (a tab, a pasted URL, a bare iframe ``src``)
+  therefore paints it without running its scripts; the visitor path is
+  untouched because ``client.html`` fetches the HTML into a ``blob:`` iframe
+  that inherits the client page's CSP.
+- admin + mini-panel previews (archive card, *Pick* dialog, version preview,
+  mini panel Preview button) render inside ``sandbox="allow-same-origin"``
+  (fetch + Blob for the fetch-based ones) — never a top-level tab, so a
+  preview never runs the captured scripts on the panel's origin.
+
 
 ## Cleanup + perf pass (Sept 2026)
 

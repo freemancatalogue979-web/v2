@@ -107,7 +107,7 @@ ok('throttled(\n                            logger, "input-click-miss-' in sessi
    "a click that was not dispatched is throttled")
 ok(source("pcm_manager.py").count("throttled(") >= 1, "pcm_manager input failures are throttled")
 ok(source("sb_backend.py").count("throttled(") >= 4, "every SB input-dispatch failure is throttled")
-ok(source("webrtc_stream.py").count("throttled(") >= 2, "per-frame capture warnings are throttled")
+ok(not (ROOT / "webrtc_stream.py").exists(), "the video lane is gone, so it needs no throttle")
 
 # Nothing on those paths still logs per event unconditionally.
 for name, needle in [

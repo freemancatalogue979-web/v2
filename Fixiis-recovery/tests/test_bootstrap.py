@@ -63,14 +63,18 @@ class RequirementParsing(unittest.TestCase):
         names = {n.lower() for n in bootstrap.parse_requirements()}
         for needed in ("fastapi", "uvicorn", "httpx", "bcrypt", "pyjwt", "slowapi", "psutil"):
             self.assertIn(needed, names)
-        self.assertIn("opencv-python-headless", names)
+        self.assertNotIn("aiortc", names)
 
     def test_import_names_for_awkward_packages(self):
         self.assertEqual(bootstrap.import_name("PyJWT"), "jwt")
-        self.assertEqual(bootstrap.import_name("opencv-python-headless"), "cv2")
         self.assertEqual(bootstrap.import_name("playwright-stealth"), "playwright_stealth")
         self.assertEqual(bootstrap.import_name("asyncio-dgram"), "asyncio_dgram")
         self.assertEqual(bootstrap.import_name("SomethingUnknown"), "somethingunknown")
+
+    def test_video_encoding_deps_are_gone(self):
+        names = {n.lower() for n in bootstrap.parse_requirements()}
+        for gone in ("aiortc", "opencv-python-headless", "numpy", "pillow"):
+            self.assertNotIn(gone, names)
 
     def test_missing_packages_uses_the_finder(self):
         required = ["fastapi", "uvicorn", "PyJWT"]

@@ -30,12 +30,7 @@ seleniumbase>=4.34.0,<5
 # System Monitoring
 psutil==5.9.8
 
-# WebRTC Support (for advanced streaming)
-aiortc==1.9.0
 
-# Video Processing (for hardware encoding)
-opencv-python-headless==4.9.0.80
-numpy==2.0.0
 
 # Async Libraries
 asyncio-dgram==2.1.2

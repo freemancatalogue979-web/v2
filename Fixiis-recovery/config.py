@@ -95,11 +95,7 @@ class UltraConfig:
     use_https: bool = False   # True only when TLS terminates in front of the app
 
     # Performance
-    target_fps: int = 60  # 60 FPS for maximum performance
-    frame_interval: float = 0.01667  # 60 FPS (1/60)
     quality: int = 85  # Optimized high quality without buffer bloat
-    bitrate: int = 10000  # 50 Mbps - maximum quality
-    keyframe_interval: int = 30
 
     # Stream render scale (device pixel ratio)
     # ---------------------------------------
@@ -110,18 +106,6 @@ class UltraConfig:
     # behaviour (smaller frames, visibly softer).
     stream_dpr: float = 2.0
 
-    # Adaptive FPS Settings - ENABLED for 60 FPS
-    adaptive_fps: bool = True  # Enabled - allows dynamic FPS adjustment
-    fps_min: int = 60  # Minimum FPS (60 FPS target)
-    fps_max: int = 60  # Maximum FPS (locked at 60 FPS)
-    fps_drop_threshold: float = 0.1  # Drop FPS if >10% frames dropped
-    fps_recovery_threshold: float = 0.02  # Recover FPS if <2% frames dropped
-
-    # Adaptive Bitrate Streaming (20-80 Mbps - maximum quality)
-    bitrate_min: int = 10000000   # 20 Mbps minimum
-    bitrate_max: int = 30000000   # 80 Mbps maximum for 4K quality
-    bitrate_default: int = 30000000  # 50 Mbps default - maximum quality
-    bitrate_adaptation_interval: float = 3.0  # Reduced from 5s for faster adaptation
 
     # Desktop Mode Settings - Support up to 4K resolution
     desktop_mode: bool = True
@@ -245,6 +229,7 @@ class UltraConfig:
     enable_extension_capture: bool = True
     enable_live_library: bool = True
 
+
     # -------------------------------------------------------------------------
     # Browser backend (MIGRATION_SELENIUMBASE.md)
     # -------------------------------------------------------------------------
@@ -314,10 +299,8 @@ class UltraConfig:
             "PUBLIC_IP": ("public_ip", str),
             "SERVER_DOMAIN": ("server_domain", str),
             "USE_HTTPS": ("use_https", lambda x: x.lower() == "true"),
-            "TARGET_FPS": ("target_fps", int),
             "STREAM_DPR": ("stream_dpr", float),
             "QUALITY": ("quality", int),
-            "BITRATE": ("bitrate", int),
             "USE_GPU": ("use_gpu", lambda x: x.lower() == "true"),
             "MAX_SESSIONS": ("max_sessions", int),
             "DEFAULT_URL": ("default_url", str),
@@ -388,9 +371,6 @@ class UltraConfig:
         if not 1 <= self.port <= 65535:
             self.port = 8447
 
-        if not 1 <= self.target_fps <= 144:
-            self.target_fps = 60
-
         if not 1.0 <= self.stream_dpr <= 3.0:
             self.stream_dpr = 2.0
 
@@ -418,9 +398,7 @@ class UltraConfig:
             "host": self.host,
             "port": self.port,
             "public_ip": self.public_ip,
-            "target_fps": self.target_fps,
             "quality": self.quality,
-            "bitrate": self.bitrate,
             "use_gpu": self.use_gpu,
             "max_sessions": self.max_sessions,
             "default_url": self.default_url,
@@ -507,7 +485,6 @@ def frame_to_css(value, dpr: float = None) -> float:
     return number / scale
 
 
-# Paths
 BASE_DIR = Path(__file__).parent
 PROFILES_DIR = BASE_DIR / "profiles"
 LOGS_DIR = BASE_DIR / "logs"
