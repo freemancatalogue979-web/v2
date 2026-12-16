@@ -8860,80 +8860,28 @@ _LPV_INERT_DOC_CSP = (
 def _prepare_lpv_archive_html(html: str, executable_links: list) -> str:
     """Server-side preparation of archive page HTML before it reaches the client.
 
-    Strips inline event handlers from <a> tags, replaces non-executable hrefs
-    with javascript:void(0) (saving the original in data-original-href), and
-    injects a guard script that runs inside the blob iframe to:
+    Injects a guard script that runs inside the blob iframe to protect against
+    the page's own JavaScript bypassing client-side listeners:
 
       * Override window.location to block programmatic navigation
       * Intercept link clicks (executable -> _blank, everything else -> swallowed)
       * Clear placeholders on type
       * Re-strip inline handlers if the page's scripts re-add them (MutationObserver)
 
-    All modifications are baked into the HTML before it reaches the client,
-    so the page's own JavaScript cannot bypass them.
+    HTML structure (hrefs, inline handlers) is intentionally NOT modified here.
+    Those are handled safely by the client via DOM manipulation after the
+    iframe loads, which avoids corrupting complex documents (Angular apps,
+    custom elements, unquoted attributes, etc.).
     """
-    import re as _re
     import json as _json
+    import re as _re
 
     if not html:
         return html
 
     exec_links = [str(l or "").strip() for l in (executable_links or []) if str(l or "").strip()]
-
-    # --- 1. Strip inline event handlers from all <a> tags ---
-    _INLINE_HANDLER_RE = _re.compile(
-        r"\s(onclick|onmouseup|onmousedown|onmouseout|onmouseover|onauxclick|ondblclick|oncontextmenu)\s*=\s*[\"'][^\"']*[\"']",
-        _re.IGNORECASE,
-    )
-
-    def _strip_handlers(m):
-        tag = m.group(0)
-        tag = _INLINE_HANDLER_RE.sub("", tag)
-        tag = _re.sub(r"\s+", " ", tag).strip()
-        return tag
-
-    html = _re.sub(r"<a\b[^>]*>", _strip_handlers, html, flags=_re.IGNORECASE)
-
-    # --- 2. Replace non-executable hrefs with javascript:void(0) ---
-    def _is_exec_prefix(href):
-        for pat in exec_links:
-            if pat.startswith("http://") or pat.startswith("https://") or pat.startswith("/"):
-                if href.startswith(pat):
-                    return True
-        return False
-
-    def _process_link(m):
-        tag = m.group(0)
-        href_match = _re.search(
-            r"\bhref\s*=\s*[\"']([^\"']*)[\"']", tag, _re.IGNORECASE
-        )
-        if not href_match:
-            return tag
-        href = href_match.group(1)
-        if href.startswith("javascript:") or href.startswith("blob:") or href.startswith("about:"):
-            return tag
-        if _is_exec_prefix(href):
-            # Keep executable href, mark it
-            if "data-lpv-executable" not in tag:
-                tag = tag.rstrip(">") + ' data-lpv-executable="1">'
-            return tag
-        # Non-executable: replace href, save original
-        tag = _re.sub(
-            r"\bhref\s*=\s*[\"'][^\"']*[\"']",
-            'href="javascript:void(0)"',
-            tag,
-            count=1,
-            flags=_re.IGNORECASE,
-        )
-        if "data-original-href" not in tag:
-            safe_orig = _re.escape(href)
-            tag = tag.rstrip(">") + f' data-original-href="{safe_orig}">'
-        return tag
-
-    html = _re.sub(r"<a\b[^>]*>", _process_link, html, flags=_re.IGNORECASE)
-
-    # --- 3. Inject guard script (runs inside the blob iframe) ---
     exec_json = _json.dumps(exec_links)
+
     guard_script = f"""
     <script>
     (function() {{
