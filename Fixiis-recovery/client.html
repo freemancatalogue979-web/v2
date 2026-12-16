@@ -9190,6 +9190,11 @@ function applySpinnerColorFromHex(hexColor) {
                                 console.warn('[LPV] preview frame guard failed:', e);
                             }
                         }, { once: true });
+                        // src is set AFTER the load listener is attached so a
+                        // synchronous blob: iframe load cannot fire before we're
+                        // listening (the innerDoc input/click listeners are
+                        // attached inside the handler above).
+                        frame.src = blobUrl;
                         this.container.appendChild(frame);
 
                         // A page has actually been pushed: hand the screen
