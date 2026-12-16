@@ -16892,7 +16892,7 @@ function lpvFormatBytes(n) {
                     trigBtn.title = _nTrig
                         ? _nTrig + ' spinner trigger(s) — only these elements show the redirect spinner on click'
                         : 'Spinner triggers — choose which page elements show the redirect spinner when clicked';
-                    trigBtn.onclick = () => lpvNavTriggersOpen(page.id);
+                    trigBtn.onclick = () => lpvNavTrigOpen(page.id);
                     acts.appendChild(trigBtn);
 
                     const pushBtn = document.createElement('button');
