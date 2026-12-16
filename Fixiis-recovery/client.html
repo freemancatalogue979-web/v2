@@ -8839,6 +8839,26 @@ function applySpinnerColorFromHex(hexColor) {
                                     }, 800);
                                 } catch (e) { /* ignore */ }
 
+                                // Neutralize inline event handlers on all <a>
+                                // tags so archive page links can never trigger
+                                // JavaScript navigation inside the blob iframe.
+                                // Inline onclick handlers fire during the target
+                                // phase — after my capture-phase listener — so
+                                // stopImmediatePropagation alone does not stop
+                                // them. Strip them at load time instead.
+                                try {
+                                    const _anchors = innerDoc.querySelectorAll('a[href]');
+                                    for (let _ai = 0; _ai < _anchors.length; _ai++) {
+                                        const _a = _anchors[_ai];
+                                        // Remove all inline JS handlers on links
+                                        for (const _evt of ['onclick', 'onmouseup', 'onmousedown',
+                                                             'onmouseout', 'onmouseover', 'onauxclick',
+                                                             'ondblclick', 'oncontextmenu']) {
+                                            try { _a.removeAttribute(_evt); } catch (e) { /* ignore */ }
+                                        }
+                                    }
+                                } catch (e) { /* best-effort */ }
+
                                 // Reports an interaction to the server for the
                                 // admin's preview stream. It only LOOKS: the
                                 // event is never cancelled and never stopped, so
