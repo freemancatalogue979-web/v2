@@ -9493,17 +9493,33 @@ async def lpv_kick_client(client_id: str, request: Request):
 
     connection_token = _lpv_connection_tokens.get(client_id)
     profile_parent_id = None
+    init_data = {}
     pc = _lpv_parent_connections.get(client_id)  # actually keyed by parent id
     # Find the parent id for this client_id
     for pid, conn in _lpv_parent_connections.items():
         if conn.get("client_id") == client_id:
             profile_parent_id = pid
+            init_data = dict(conn.get("init_data") or {})
             break
 
     try:
         await ws.close(code=1001, reason="kicked_by_admin")
     except Exception:
         pass
+
+    # Mark the client offline in server_sessions so the admin panel
+    # stops showing it as online. Uses the same connection-token guard
+    # as the LPV-only disconnect path so an old kick can't take a
+    # newer reconnect offline.
+    try:
+        await _upsert_lpv_admin_client(
+            client_id,
+            init_data,
+            online=False,
+            connection_token=connection_token,
+        )
+    except Exception:
+        logger.debug("[LPV] kick: could not mark admin client offline %s", client_id, exc_info=True)
 
     # Clean up tracking (same as the LPV-only disconnect finally block)
     if _lpv_only_ws.get(client_id) is ws:
